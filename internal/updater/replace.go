@@ -40,7 +40,12 @@ func (u *Updater) replace(ctx context.Context, name string, old recreate.Contain
 				u.blocked[name] = block{to, time.Now(), err}
 				u.log.Error("rolled back", "container", name, "image", image, "to", to, "step", step, "error", err)
 			}
-			return image, false, errors.Join(err, checkErr)
+			cause := errors.Join(err, checkErr)
+			if checkErr != nil || state.Name != "/"+name {
+				// Until we can account for the stop, a stopped target needs attention.
+				u.blocked[name] = block{to, time.Now(), cause}
+			}
+			return image, false, cause
 		}
 	}
 	progress("rename")
@@ -160,16 +165,12 @@ func (u *Updater) prove(ctx context.Context, id string, config *recreate.Config)
 		if err != nil {
 			return err
 		}
-		if !c.State.Running || c.RestartCount != 0 {
-			return errors.New("replacement exited or restarted")
-		}
-		if health && c.State.Health != nil {
-			switch c.State.Health.Status {
-			case "healthy":
+		if health {
+			if c.State.Running && c.State.Health != nil && c.State.Health.Status == "healthy" {
 				return nil
-			case "unhealthy":
-				return errors.New("replacement is unhealthy")
 			}
+		} else if !c.State.Running || c.RestartCount != 0 {
+			return errors.New("replacement exited or restarted")
 		}
 		remaining := time.Until(deadline)
 		if !health && remaining <= 0 {
@@ -188,6 +189,9 @@ func (u *Updater) prove(ctx context.Context, id string, config *recreate.Config)
 // the predecessor permission to delete it.
 func (u *Updater) awaitTakeover(ctx context.Context, name, image, id string, config *recreate.Config) error {
 	delay := u.Settle
+	deadline := time.Now().Add(u.HealthTimeout)
+	h := config.Healthcheck
+	health := h != nil && len(h.Test) > 0 && h.Test[0] != "NONE"
 	for {
 		select {
 		case <-u.term:
@@ -199,10 +203,10 @@ func (u *Updater) awaitTakeover(ctx context.Context, name, image, id string, con
 		}
 		delay = min(u.Interval, u.Settle)
 		c, err := u.docker.Inspect(ctx, id)
-		if err == nil && (!c.State.Running || c.RestartCount != 0) {
+		if err == nil && (!c.State.Running || (!health && c.RestartCount != 0)) {
 			return errors.New("successor exited or restarted")
 		}
-		if err == nil && c.State.Health != nil && c.State.Health.Status == "unhealthy" {
+		if err == nil && health && time.Now().After(deadline) && (c.State.Health == nil || c.State.Health.Status != "healthy") {
 			return errors.New("successor is unhealthy")
 		}
 		if errors.Is(err, dockerapi.Status(404)) {

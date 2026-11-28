@@ -398,3 +398,17 @@ func TestTermDuringHandover(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestHealthCanRecoverBeforeDeadline(t *testing.T) {
+	f := setup(t)
+	f.u.HealthTimeout = 5 * time.Second
+	for _, status := range []string{"unhealthy", "healthy"} {
+		c := f.container(newID, "web", true, status)
+		c = strings.Replace(c, "{", `{"RestartCount":1,`, 1)
+		f.calls = append(f.calls, get("/containers/"+newID+"/json", c))
+	}
+	cfg := &recreate.Config{Healthcheck: &recreate.Healthcheck{Test: []string{"CMD", "check"}}}
+	if err := f.u.prove(t.Context(), newID, cfg); err != nil {
+		t.Fatal(err)
+	}
+}
