@@ -89,7 +89,7 @@ func setup(t *testing.T) *fixture {
 			full += "?" + r.URL.RawQuery
 		}
 		actual := r.Method + " " + full
-		if actual == "POST /containers/create?name=web" {
+		if actual == "POST /containers/create?name=web&platform=linux%2Farm64" {
 			body, _ := io.ReadAll(r.Body)
 			f.mu.Lock()
 			f.created = string(body)
@@ -151,7 +151,7 @@ func (f *fixture) image(id string, digests ...string) string {
 		refs = append(refs, f.ref+"@"+d)
 	}
 	b, _ := json.Marshal(refs)
-	return fmt.Sprintf(`{"Id":%q,"RepoDigests":%s,"Config":{"Labels":{"org.opencontainers.image.revision":"sample"}}}`, id, b)
+	return fmt.Sprintf(`{"Id":%q,"Os":"linux","Architecture":"arm64","RepoDigests":%s,"Config":{"Labels":{"org.opencontainers.image.revision":"sample"}}}`, id, b)
 }
 func (f *fixture) initial() []call {
 	return []call{
@@ -161,7 +161,7 @@ func (f *fixture) initial() []call {
 }
 func (f *fixture) pull() []call {
 	return []call{
-		{"POST /images/create?fromImage=" + strings.ReplaceAll(strings.ReplaceAll(f.ref, ":", "%3A"), "/", "%2F") + "&tag=latest", `{"status":"Digest: ` + nextDigest + `"}`, 200},
+		{"POST /images/create?fromImage=" + strings.ReplaceAll(strings.ReplaceAll(f.ref, ":", "%3A"), "/", "%2F") + "&platform=linux%2Farm64&tag=latest", `{"status":"Digest: ` + nextDigest + `"}`, 200},
 		get("/images/"+f.ref+"/json", f.image(newImage, nextDigest)), get("/containers/"+oldID+"/json", f.container(oldID, "web", true, "")),
 	}
 }
@@ -274,7 +274,7 @@ func TestTransactions(t *testing.T) {
 					return
 				}
 				script = append(script, c)
-				create := call{"POST /containers/create?name=web", fmt.Sprintf(`{"Id":%q}`, newID), 201}
+				create := call{"POST /containers/create?name=web&platform=linux%2Farm64", fmt.Sprintf(`{"Id":%q}`, newID), 201}
 				if failure == "create" || failure == "restore name" || failure == "restart old" {
 					create.status = 500
 					script = append(script, create)
@@ -700,7 +700,7 @@ func TestReplacementKeepsChangesMadeDuringThePull(t *testing.T) {
 	script = append(script,
 		post("/containers/"+oldID+"/stop"),
 		post("/containers/"+oldID+"/rename?name=web-picket-old"),
-		call{"POST /containers/create?name=web", fmt.Sprintf(`{"Id":%q}`, newID), 201},
+		call{"POST /containers/create?name=web&platform=linux%2Farm64", fmt.Sprintf(`{"Id":%q}`, newID), 201},
 		get("/containers/"+newID+"/json", f.container(newID, "web", false, "")),
 		post("/containers/"+newID+"/start"),
 		get("/containers/"+newID+"/json", healthy),
@@ -744,5 +744,15 @@ func TestPausedReplacementIsNotProven(t *testing.T) {
 	f.calls = []call{get("/containers/"+newID+"/json", paused)}
 	if err := f.u.prove(t.Context(), newID, &recreate.Config{}); err == nil {
 		t.Fatal("a paused replacement passed the proof")
+	}
+}
+
+func TestPulledPlatformMismatchLeavesContainerRunning(t *testing.T) {
+	f := setup(t)
+	pull := f.pull()[:2]
+	pull[1].body = strings.Replace(pull[1].body, "arm64", "amd64", 1)
+	f.calls = append(f.initial(), pull...)
+	if _, changed, err := f.u.check(t.Context(), "web"); changed || err == nil || !strings.Contains(err.Error(), "platform") {
+		t.Fatal(changed, err)
 	}
 }

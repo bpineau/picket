@@ -67,7 +67,7 @@ func (u *Updater) replace(ctx context.Context, name string, old recreate.Contain
 	}
 
 	u.step(name, "create")
-	if newID, err = u.docker.Create(ctx, name, body); err != nil {
+	if newID, err = u.docker.Create(ctx, name, oldImage.Platform(), body); err != nil {
 		return fail("create", err)
 	}
 	// The image can be retagged between the pull and the create: never start

@@ -333,9 +333,9 @@ func (c *Client) Rename(ctx context.Context, id, name string) error {
 }
 
 // Create creates a container from a request body and returns its full ID.
-func (c *Client) Create(ctx context.Context, name string, body []byte) (string, error) {
+func (c *Client) Create(ctx context.Context, name, platform string, body []byte) (string, error) {
 	var v struct{ ID string }
-	if err := c.call(ctx, "POST", "/containers/create", url.Values{"name": {name}}, body, &v); err != nil {
+	if err := c.call(ctx, "POST", "/containers/create", url.Values{"name": {name}, "platform": {platform}}, body, &v); err != nil {
 		return "", err
 	}
 	if !objectID.MatchString(v.ID) {

@@ -100,7 +100,9 @@ manifest digest with the local image's RepoDigests. If they differ, it pulls
 the tag, for the platform of the image it runs, and reads the manifest
 digest from Docker's pull progress. Before
 stopping the container it checks that the tagged image has that digest and
-that the digest is not blocked. A missing or conflicting digest fails the
+the original platform, and that the digest is not blocked. If Docker resolves
+the tag to another platform, picket leaves the container running. It requests
+the original platform again when creating the replacement. A missing or conflicting digest fails the
 check. If the pulled image is already running, picket skips the replacement.
 A locally built image may have no previous manifest digest.
 

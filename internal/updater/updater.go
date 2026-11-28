@@ -377,7 +377,11 @@ func (u *Updater) check(ctx context.Context, name string) (string, bool, error) 
 		return image, false, nil
 	}
 
-	to, err := u.docker.Pull(ctx, ref.Repository(), ref.Tag, old.Platform(), remote.PullAuth(ref.Host))
+	platform := old.Platform()
+	if platform == "" {
+		return image, false, errors.New("cannot determine the running image's platform")
+	}
+	to, err := u.docker.Pull(ctx, ref.Repository(), ref.Tag, platform, remote.PullAuth(ref.Host))
 	if err != nil {
 		return image, false, err
 	}
@@ -387,6 +391,9 @@ func (u *Updater) check(ctx context.Context, name string) (string, bool, error) 
 	}
 	if !registry.ContainsDigest(fresh.RepoDigests, to) {
 		return image, false, errors.New("tag no longer identifies the pulled manifest")
+	}
+	if fresh.Platform() != platform {
+		return image, false, errors.New("tag does not identify the pulled platform")
 	}
 	if fresh.ID == old.ID {
 		// The tag now names another manifest of the same image, as when a

@@ -78,7 +78,7 @@ func TestErrorsKeepRecognizedDaemonReasons(t *testing.T) {
 	}
 
 	// A create refusal can quote the submitted environment.
-	_, err = daemon(t, 400, `{"message":"invalid env SECRET=value"}`).Create(t.Context(), "web", []byte(`{}`))
+	_, err = daemon(t, 400, `{"message":"invalid env SECRET=value"}`).Create(t.Context(), "web", "linux/amd64", []byte(`{}`))
 	if !errors.Is(err, Status(400)) || strings.Contains(err.Error(), "SECRET") {
 		t.Fatal(err)
 	}
