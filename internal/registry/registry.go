@@ -135,13 +135,13 @@ func (c *Client) token(ctx context.Context, r Reference, auth string, login cred
 	if resp.StatusCode != 200 {
 		return "", fmt.Errorf("token service HTTP %d", resp.StatusCode)
 	}
-	const max = 64 << 10
-	data, err := io.ReadAll(io.LimitReader(resp.Body, max+1))
+	const limit = 64 << 10
+	data, err := io.ReadAll(io.LimitReader(resp.Body, limit+1))
 	var t struct {
 		Token  string
 		Access string `json:"access_token"`
 	}
-	if err != nil || len(data) > max || json.Unmarshal(data, &t) != nil {
+	if err != nil || len(data) > limit || json.Unmarshal(data, &t) != nil {
 		return "", errors.New("invalid or oversized token response")
 	}
 	if t.Token == "" {

@@ -102,7 +102,7 @@ func TestRejectMalformedRegistryResponses(t *testing.T) {
 					case "trailing token JSON":
 						fmt.Fprint(w, `{"token":"ok"}{}`)
 					case "redirected token":
-						http.Redirect(w, r, "/unexpected", 307)
+						http.Redirect(w, r, "/unexpected", http.StatusTemporaryRedirect)
 					case "bad token alphabet":
 						fmt.Fprint(w, `{"token":"user:secret"}`)
 					}
@@ -121,7 +121,7 @@ func TestRejectMalformedRegistryResponses(t *testing.T) {
 				case "bad digest":
 					w.Header().Set("Docker-Content-Digest", strings.ToUpper(d))
 				case "redirect":
-					http.Redirect(w, r, "/unexpected", 307)
+					http.Redirect(w, r, "/unexpected", http.StatusTemporaryRedirect)
 				default:
 					w.Header().Set("WWW-Authenticate", fmt.Sprintf(`Bearer realm="%s/token"`, origin))
 					w.WriteHeader(401)

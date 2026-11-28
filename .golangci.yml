@@ -1,0 +1,30 @@
+version: "2"
+
+linters:
+  default: standard
+  enable:
+    - gocritic
+    - misspell
+    - revive
+    - unconvert
+  settings:
+    errcheck:
+      exclude-functions:
+        # Closing a response body, or a file opened only for reading, cannot
+        # lose data: there is nothing to report when it fails.
+        - (io.Closer).Close
+        - (*os.File).Close
+  exclusions:
+    rules:
+      # Test servers write their replies and remove their temporary
+      # directories on a best-effort basis.
+      - path: _test\.go
+        linters: [errcheck]
+
+formatters:
+  enable:
+    - gofmt
+
+issues:
+  max-issues-per-linter: 0
+  max-same-issues: 0

@@ -9,6 +9,26 @@ permissions:
   contents: read
 
 jobs:
+  # The linters are third-party programs: they run in a job of their own, so
+  # that they never share a runner with the binaries a release is checked
+  # against.
+  lint:
+    runs-on: ubuntu-24.04
+    env:
+      GOTOOLCHAIN: local
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
+        with:
+          go-version: '1.27.4'
+          cache: false
+      - name: Install the pinned linters
+        run: make tools
+      - name: Format, vet, dependencies, lint and vulnerabilities
+        run: make fmt-check vet nodeps lint vuln
+
   gate:
     strategy:
       matrix:
@@ -29,17 +49,13 @@ jobs:
         with:
           go-version: '1.27.4'
           cache: false
-      - name: Check sources and race-test
-        run: |
-          go mod edit -json | jq -e '(.Require // [] | length) == 0'
-          test -z "$(gofmt -l .)"
-          go vet ./...
-          go test -race -timeout 120s ./...
+      - name: Check dependencies and race-test
+        run: make nodeps test
       - name: Run confined integration and record idle memory
         run: |
           command -v strace || sudo apt-get install -y strace
           mkdir -p dist
-          PICKET_TEST_INSTALL_CA=1 PICKET_TEST_MEMORY_FILE="$PWD/dist/memory-$ARCH.txt" go test -tags integration -count=1 -timeout 12m -run '^TestDockerIntegration$' -v .
+          PICKET_TEST_INSTALL_CA=1 PICKET_TEST_MEMORY_FILE="$PWD/dist/memory-$ARCH.txt" make integration
           test -s "dist/memory-$ARCH.txt"
       - name: Verify reproducible release binary
         run: |

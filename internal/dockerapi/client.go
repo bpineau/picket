@@ -46,7 +46,7 @@ var (
 // for one with errors.Is(err, dockerapi.Status(404)).
 type Status int
 
-func (s Status) Error() string { return fmt.Sprintf("Docker HTTP %d", s) }
+func (s Status) Error() string { return fmt.Sprintf("daemon answered HTTP %d", int(s)) }
 
 // Client talks only to the daemon at its configured socket.
 type Client struct{ http *http.Client }
@@ -109,7 +109,7 @@ func allowed(method, path string) bool {
 func (c *Client) request(ctx context.Context, method, path string, query url.Values,
 	body []byte, auth string) (io.ReadCloser, error) {
 	if !allowed(method, path) {
-		return nil, fmt.Errorf("Docker endpoint refused: %s %s", method, path)
+		return nil, fmt.Errorf("endpoint refused: %s %s", method, path)
 	}
 	route := path
 	if path != "/_ping" && path != "/version" {
@@ -128,7 +128,7 @@ func (c *Client) request(ctx context.Context, method, path string, query url.Val
 	}
 	resp, err := c.http.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("Docker %s %s: %w", method, path, err)
+		return nil, fmt.Errorf("%s %s: %w", method, path, err)
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		defer resp.Body.Close()
@@ -194,15 +194,18 @@ func (c *Client) Check(ctx context.Context) error {
 	if err := c.call(ctx, "GET", "/_ping", nil, nil, nil); err != nil {
 		return err
 	}
-	var v struct{ ApiVersion, MinAPIVersion string }
+	var v struct {
+		APIVersion    string `json:"ApiVersion"`
+		MinAPIVersion string
+	}
 	if err := c.call(ctx, "GET", "/version", nil, nil, &v); err != nil {
 		return err
 	}
 	lo, err1 := minorVersion(v.MinAPIVersion)
-	hi, err2 := minorVersion(v.ApiVersion)
+	hi, err2 := minorVersion(v.APIVersion)
 	pinned, _ := minorVersion(Version)
 	if err1 != nil || err2 != nil || lo > pinned || hi < pinned {
-		return fmt.Errorf("daemon supports Engine API %s to %s, not %s", v.MinAPIVersion, v.ApiVersion, Version)
+		return fmt.Errorf("daemon supports Engine API %s to %s, not %s", v.MinAPIVersion, v.APIVersion, Version)
 	}
 	return nil
 }

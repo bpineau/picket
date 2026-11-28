@@ -190,9 +190,11 @@ processes, listening ports or capabilities.
 
 ## Verifying a release
 
-Tag builds require the test workflow on native amd64 and arm64 runners.
-It runs formatting, vet, race tests, a dependency check and a confined
-Docker integration. It compares two independently compiled binaries and
+Tag builds require the test workflow. A separate job runs formatting, vet,
+the dependency check, golangci-lint and govulncheck at pinned versions
+(`make tools`), so that no third-party tool shares a runner with the release
+binaries. On native amd64 and arm64 runners, the gate runs the race tests
+and a confined Docker integration. It compares two independently compiled binaries and
 the binary exported from the Dockerfile. The build stage compiles offline
 using the pinned Go image. The release job publishes the multi-platform
 image to GHCR and attests its digest. Its BuildKit daemon is pinned by
@@ -225,7 +227,7 @@ gh attestation verify "oci://ghcr.io/example/picket@${PICKET_IMAGE_DIGEST}" --re
 On a Linux host with a local Docker Engine, Compose, strace and Go, run:
 
 ```sh
-go test -tags integration -count=1 -v -timeout 12m -run '^TestDockerIntegration$' .
+make integration
 ```
 
 The test creates a loopback TLS registry, a two-network Compose service and

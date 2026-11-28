@@ -40,10 +40,14 @@ it describes. No design notes, plans or progress reports are committed here.
 ## Gate
 
 ```sh
-gofmt -l .                      # must be silent
-go vet ./...
-go test -race -timeout 120s ./...
+make tools    # once: the pinned golangci-lint and govulncheck, into GOBIN
+make check    # gofmt, go vet, no dependency, golangci-lint, govulncheck, race tests
+make integration   # on Linux with Docker, Compose and strace
 ```
+
+The linters are configured in `.golangci.yml`; fix a finding rather than
+silence it, and give the reason next to any exclusion. CI runs the same
+targets.
 
 ## Package map
 

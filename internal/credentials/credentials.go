@@ -19,7 +19,7 @@ import (
 const Hub = "registry-1.docker.io"
 
 // ErrHelper indicates that a watched registry needs an external program.
-var ErrHelper = errors.New("Docker credential helpers and credsStore are unsupported")
+var ErrHelper = errors.New("credential helpers and credsStore are not supported")
 
 // Login is the basic credential for one registry.
 type Login struct {
@@ -102,10 +102,10 @@ func read(path string) (config, error) {
 		return cfg, errors.New("cannot open Docker config.json")
 	}
 	defer f.Close()
-	const max = 1 << 20
-	b, err := io.ReadAll(io.LimitReader(f, max+1))
+	const limit = 1 << 20
+	b, err := io.ReadAll(io.LimitReader(f, limit+1))
 	object := strings.HasPrefix(strings.TrimSpace(string(b)), "{")
-	if err != nil || len(b) > max || !object || json.Unmarshal(b, &cfg) != nil {
+	if err != nil || len(b) > limit || !object || json.Unmarshal(b, &cfg) != nil {
 		return cfg, errors.New("invalid or oversized Docker config.json")
 	}
 	return cfg, nil
