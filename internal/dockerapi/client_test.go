@@ -1,6 +1,7 @@
 package dockerapi
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
@@ -42,6 +43,9 @@ func TestAllowList(t *testing.T) {
 		{"GET", "/v1.44/version", false},
 		{"POST", "/images/prune", false},
 		{"GET", "//version", false},
+		{"GET", "version", false},                      // relative
+		{"GET", "/images/web latest/json", false},      // invalid segment
+		{"PUT", "/images/example.com/web/json", false}, // read only
 	} {
 		if allowed(tc.method, tc.path) != tc.ok {
 			t.Error(tc)
@@ -49,8 +53,8 @@ func TestAllowList(t *testing.T) {
 	}
 }
 
-// daemon serves one fixed reply on a Unix socket, like the Docker daemon.
-func daemon(t *testing.T, status int, body string) *Client {
+// serve runs handler on a Unix socket, like the Docker daemon.
+func serve(t *testing.T, handler http.HandlerFunc) *Client {
 	t.Helper()
 	dir, err := os.MkdirTemp("", "pk") // short: Unix socket paths are limited
 	if err != nil {
@@ -58,10 +62,7 @@ func daemon(t *testing.T, status int, body string) *Client {
 	}
 	t.Cleanup(func() { os.RemoveAll(dir) })
 	path := filepath.Join(dir, "s")
-	s := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		w.WriteHeader(status)
-		fmt.Fprint(w, body)
-	}))
+	s := httptest.NewUnstartedServer(handler)
 	s.Listener.Close()
 	if s.Listener, err = net.Listen("unix", path); err != nil {
 		t.Fatal(err)
@@ -69,6 +70,43 @@ func daemon(t *testing.T, status int, body string) *Client {
 	s.Start()
 	t.Cleanup(s.Close)
 	return New(path)
+}
+
+// daemon serves one fixed reply to every request.
+func daemon(t *testing.T, status int, body string) *Client {
+	t.Helper()
+	return serve(t, func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(status)
+		fmt.Fprint(w, body)
+	})
+}
+
+type reply struct {
+	status int
+	body   string
+}
+
+// routes serves a reply per "METHOD /path", the path without its API version
+// prefix (or prefixed "1.49:" when requested under API 1.49), and fails the
+// test on any other request.
+func routes(t *testing.T, table map[string]reply) *Client {
+	t.Helper()
+	return serve(t, func(w http.ResponseWriter, r *http.Request) {
+		path := r.URL.Path
+		if p, ok := strings.CutPrefix(path, "/v1.44"); ok {
+			path = p
+		} else if p, ok := strings.CutPrefix(path, "/v1.49"); ok {
+			path = "1.49:" + p
+		}
+		rep, ok := table[r.Method+" "+path]
+		if !ok {
+			t.Errorf("unexpected %s %s", r.Method, r.URL.Path)
+			w.WriteHeader(500)
+			return
+		}
+		w.WriteHeader(rep.status)
+		fmt.Fprint(w, rep.body)
+	})
 }
 
 func TestErrorsKeepRecognizedDaemonReasons(t *testing.T) {
@@ -131,3 +169,5 @@ func TestPullRequiresAConsistentDigest(t *testing.T) {
 		})
 	}
 }
+
+func jsonUnmarshal(s string, v any) error { return json.Unmarshal([]byte(s), v) }

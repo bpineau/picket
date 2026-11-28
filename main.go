@@ -109,15 +109,18 @@ func fromEnvironment(f *flag.FlagSet, getenv func(string) (string, bool)) error 
 	return err
 }
 
-func main() { os.Exit(run()) }
+func main() { os.Exit(run(os.Args[1:], os.LookupEnv, os.Stdout, os.Stderr)) }
 
-func run() int {
-	log := slog.New(slog.NewTextHandler(os.Stdout, nil))
+// run is picket from its arguments to its exit status: 0 after a clean stop,
+// 1 when a --once cycle failed, 2 for a configuration error. The log goes to
+// stdout, flag usage to stderr.
+func run(args []string, getenv func(string) (string, bool), stdout, stderr io.Writer) int {
+	log := slog.New(slog.NewTextHandler(stdout, nil))
 	fail := func(err error) int {
 		log.Error("error", "container", "", "image", "", "error", err)
 		return 2
 	}
-	o, err := parse(os.Args[1:], os.LookupEnv, os.Stderr)
+	o, err := parse(args, getenv, stderr)
 	if errors.Is(err, flag.ErrHelp) {
 		return 0
 	}

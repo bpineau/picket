@@ -44,8 +44,13 @@ it describes. No design notes, plans or progress reports are committed here.
 ```sh
 make tools    # once: the pinned golangci-lint and govulncheck, into GOBIN
 make check    # gofmt, go vet, no dependency, golangci-lint, govulncheck, race tests
+make cover   # coverage per package and in total
 make integration   # on Linux with Docker, Compose and strace
 ```
+
+Every branch has a test, error paths included: only `main()` itself, a
+single `os.Exit(run(...))`, is not covered. A branch that no test can reach
+is removed rather than reached through a hook.
 
 The linters are configured in `.golangci.yml`; fix a finding rather than
 silence it, and give the reason next to any exclusion. CI runs the same

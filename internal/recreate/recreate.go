@@ -341,8 +341,9 @@ func preserveVolumes(old Container, host map[string]json.RawMessage) error {
 	}
 	for i, raw := range mounts {
 		var m struct{ Type, Source, Target string }
-		if err := json.Unmarshal(raw, &m); err != nil {
-			return fmt.Errorf("HostConfig.Mounts: %w", err)
+		var fields map[string]json.RawMessage // to rewrite Source, keeping the rest byte for byte
+		if json.Unmarshal(raw, &m) != nil || json.Unmarshal(raw, &fields) != nil {
+			return errors.New("HostConfig.Mounts: invalid mount")
 		}
 		covered[m.Target] = true
 		if m.Type != "volume" || m.Source != "" {
@@ -352,9 +353,8 @@ func preserveVolumes(old Container, host map[string]json.RawMessage) error {
 		if name == "" {
 			return errors.New("missing source for anonymous mount")
 		}
-		if mounts[i], err = setField(raw, "Source", name); err != nil {
-			return err
-		}
+		fields["Source"] = rawJSON(name)
+		mounts[i] = rawJSON(fields)
 	}
 	for _, v := range old.Mounts {
 		if v.Type == "volume" && !covered[v.Destination] {
@@ -368,17 +368,6 @@ func preserveVolumes(old Container, host map[string]json.RawMessage) error {
 		host["Mounts"] = rawJSON(mounts)
 	}
 	return nil
-}
-
-// setField returns the JSON object raw with key set to value, keeping every
-// other field byte for byte.
-func setField(raw json.RawMessage, key string, value any) (json.RawMessage, error) {
-	var fields map[string]json.RawMessage
-	if err := json.Unmarshal(raw, &fields); err != nil {
-		return nil, err
-	}
-	fields[key] = rawJSON(value)
-	return rawJSON(fields), nil
 }
 
 // rawJSON encodes values that cannot fail to encode (strings, bools, and

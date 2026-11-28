@@ -21,6 +21,12 @@ build: ## Build the picket binary for this machine
 test: ## Run the unit tests with the race detector
 	$(GO) test -race -timeout $(TIMEOUT) ./...
 
+.PHONY: cover
+cover: ## Report test coverage per package and in total
+	$(GO) test -timeout $(TIMEOUT) -cover ./...
+	@$(GO) test -timeout $(TIMEOUT) -coverpkg=./... -coverprofile=cover.out ./... > /dev/null
+	@$(GO) tool cover -func=cover.out | tail -1
+
 .PHONY: integration
 integration: ## Run the Docker integration test (Linux with Docker, Compose and strace)
 	$(GO) test -tags integration -count=1 -v -timeout 12m -run '^TestDockerIntegration$$' .
@@ -65,7 +71,7 @@ check: fmt-check vet nodeps lint vuln test ## Run every gate, as CI does
 
 .PHONY: clean
 clean: ## Remove the built binary
-	rm -f $(BINARY)
+	rm -f $(BINARY) cover.out
 
 .PHONY: help
 help: ## List the targets

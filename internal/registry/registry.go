@@ -175,43 +175,50 @@ func (m Manifest) PullAuth(host string) string {
 	return base64.URLEncoding.EncodeToString(b)
 }
 
-// Resolve checks a tag, authenticating once if the manifest requires a token.
+// Resolve returns the manifest digest of a tag. When the registry answers
+// with a Bearer challenge, it gets a pull token and asks once more.
 func (c *Client) Resolve(ctx context.Context, r Reference, login credentials.Login) (Manifest, error) {
-	var m Manifest
 	u := url.URL{Scheme: "https", Host: r.Host, Path: "/v2/" + r.Repo + "/manifests/" + r.Tag}
 	req, err := http.NewRequestWithContext(ctx, "HEAD", u.String(), nil)
 	if err != nil {
 		return Manifest{}, errors.New("invalid manifest request")
 	}
 	req.Header.Set("Accept", manifests)
-	for attempt := 0; attempt < 2; attempt++ {
-		resp, err := c.http.Do(req)
-		if err != nil {
-			return Manifest{}, fmt.Errorf("manifest request: %w", neterror.Cause(err))
-		}
-		resp.Body.Close()
-		if resp.StatusCode == 401 && attempt == 0 {
-			h := resp.Header.Values("WWW-Authenticate")
-			if len(h) != 1 {
-				return Manifest{}, errors.New("expected one Bearer challenge")
-			}
-			tok, err := c.token(ctx, r, h[0], login)
-			if err != nil {
-				return Manifest{}, err
-			}
-			m.token = tok
-			req.Header.Set("Authorization", "Bearer "+tok)
-			continue
-		}
-		if resp.StatusCode != 200 {
-			return Manifest{}, fmt.Errorf("manifest HTTP %d", resp.StatusCode)
-		}
-		ds := resp.Header.Values("Docker-Content-Digest")
-		if len(ds) != 1 || !digest.MatchString(ds[0]) {
-			return Manifest{}, errors.New("missing or invalid manifest digest")
-		}
-		m.Digest = ds[0]
-		return m, nil
+	resp, err := c.head(req)
+	if err != nil {
+		return Manifest{}, err
 	}
-	return Manifest{}, errors.New("registry authentication failed")
+	var m Manifest
+	if resp.StatusCode == http.StatusUnauthorized {
+		challenges := resp.Header.Values("WWW-Authenticate")
+		if len(challenges) != 1 {
+			return Manifest{}, errors.New("expected one Bearer challenge")
+		}
+		if m.token, err = c.token(ctx, r, challenges[0], login); err != nil {
+			return Manifest{}, err
+		}
+		req.Header.Set("Authorization", "Bearer "+m.token)
+		if resp, err = c.head(req); err != nil {
+			return Manifest{}, err
+		}
+	}
+	if resp.StatusCode != http.StatusOK {
+		return Manifest{}, fmt.Errorf("manifest HTTP %d", resp.StatusCode)
+	}
+	digests := resp.Header.Values("Docker-Content-Digest")
+	if len(digests) != 1 || !digest.MatchString(digests[0]) {
+		return Manifest{}, errors.New("missing or invalid manifest digest")
+	}
+	m.Digest = digests[0]
+	return m, nil
+}
+
+// head sends a manifest HEAD request and closes the body it does not have.
+func (c *Client) head(req *http.Request) (*http.Response, error) {
+	resp, err := c.http.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("manifest request: %w", neterror.Cause(err))
+	}
+	resp.Body.Close()
+	return resp, nil
 }

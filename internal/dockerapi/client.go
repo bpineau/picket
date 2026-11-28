@@ -295,10 +295,7 @@ func (c *Client) Image(ctx context.Context, ref string, platform *recreate.Platf
 	var o recreate.Image
 	var query url.Values
 	if platform != nil {
-		value, err := json.Marshal(platform)
-		if err != nil {
-			return o, err
-		}
+		value, _ := json.Marshal(platform) // strings only: cannot fail
 		query = url.Values{"platform": {string(value)}}
 	}
 	if err := c.call(ctx, "GET", "/images/"+ref+"/json", query, nil, &o); err != nil {

@@ -209,7 +209,7 @@ func (u *Updater) findSelf() error {
 	if u.SelfID != "" {
 		return nil
 	}
-	if f, err := os.Open("/proc/self/mountinfo"); err == nil {
+	if f, err := os.Open(mountinfoPath); err == nil {
 		id, err := ContainerID(f)
 		f.Close()
 		if err != nil {
@@ -217,13 +217,17 @@ func (u *Updater) findSelf() error {
 		}
 		u.SelfID = id
 	}
-	if _, err := os.Stat("/.dockerenv"); err == nil && u.SelfID == "" {
+	if _, err := os.Stat(dockerenvPath); err == nil && u.SelfID == "" {
 		return errors.New("cannot identify own Docker container")
 	}
 	return nil
 }
 
 var mountID = regexp.MustCompile(`/containers/([a-f0-9]{64})/`)
+
+// Where findSelf reads its own mounts, and the file that marks a Docker
+// container.
+var mountinfoPath, dockerenvPath = "/proc/self/mountinfo", "/.dockerenv"
 
 // ContainerID returns the ID of the container whose mountinfo r is, read from
 // the source of the files Docker bind-mounts into every container. The path

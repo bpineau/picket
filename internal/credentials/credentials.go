@@ -30,28 +30,20 @@ type Login struct {
 
 var label = regexp.MustCompile(`^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$`)
 
-// ValidHost accepts a DNS name, IPv4 or bracketed IPv6, with optional port.
+// ValidHost accepts a lower-case DNS name, an IPv4 address or a bracketed
+// IPv6 address without zone, each with an optional non-zero port.
 func ValidHost(s string) bool {
 	host := s
-	if strings.HasPrefix(s, "[") && strings.HasSuffix(s, "]") {
-		host = s[1 : len(s)-1]
-		ip, err := netip.ParseAddr(host)
-		return err == nil && ip.Is6() && ip.Zone() == ""
-	}
-	if strings.Contains(s, ":") {
-		h, p, err := net.SplitHostPort(s)
-		if err != nil {
+	if h, p, err := net.SplitHostPort(s); err == nil {
+		if port, err := strconv.ParseUint(p, 10, 16); err != nil || port == 0 {
 			return false
 		}
-		port, err := strconv.ParseUint(p, 10, 16)
-		if err != nil || port == 0 {
-			return false
+		if strings.HasPrefix(s, "[") {
+			return ipv6(h)
 		}
 		host = h
-		if strings.HasPrefix(s, "[") {
-			ip, err := netip.ParseAddr(h)
-			return err == nil && ip.Is6() && ip.Zone() == ""
-		}
+	} else if strings.HasPrefix(s, "[") && strings.HasSuffix(s, "]") {
+		return ipv6(s[1 : len(s)-1])
 	}
 	if len(host) > 253 {
 		return false
@@ -62,6 +54,12 @@ func ValidHost(s string) bool {
 		}
 	}
 	return true
+}
+
+// ipv6 reports whether s is an IPv6 address without a zone.
+func ipv6(s string) bool {
+	ip, err := netip.ParseAddr(s)
+	return err == nil && ip.Is6() && ip.Zone() == ""
 }
 
 // Realms maps operator-configured registry and realm pairs.

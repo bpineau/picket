@@ -151,3 +151,102 @@ func TestSharedNetworkNamespaceDropsInheritedNames(t *testing.T) {
 		t.Fatal("inherited names kept:", got)
 	}
 }
+
+func TestDeriveRefusesInvalidInspects(t *testing.T) {
+	for name, container := range map[string]string{
+		"no config":              `{"HostConfig":{}}`,
+		"no host config":         `{"Config":{"Image":"web"}}`,
+		"bad auto-remove":        `{"Config":{"Image":"web"},"HostConfig":{"AutoRemove":"yes"}}`,
+		"bad network mode":       `{"Config":{"Image":"web"},"HostConfig":{"NetworkMode":1}}`,
+		"bad binds":              `{"Config":{"Image":"web"},"HostConfig":{"Binds":"/data"}}`,
+		"bad mounts":             `{"Config":{"Image":"web"},"HostConfig":{"Mounts":{}}}`,
+		"bad mount":              `{"Config":{"Image":"web"},"HostConfig":{"Mounts":[[]]}}`,
+		"unnamed volume":         `{"Config":{"Image":"web"},"HostConfig":{},"Mounts":[{"Type":"volume","Destination":"/data"}]}`,
+		"anonymous mount source": `{"Config":{"Image":"web"},"HostConfig":{"Mounts":[{"Type":"volume","Target":"/data"}]}}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			var c Container
+			if err := json.Unmarshal([]byte(container), &c); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := Derive(c, Image{Config: &Config{}}); err == nil {
+				t.Fatal("derived a request")
+			}
+		})
+	}
+	if _, err := Derive(Container{Config: &Config{}, HostConfig: map[string]json.RawMessage{}}, Image{}); err == nil {
+		t.Fatal("derived a request without the image's defaults")
+	}
+}
+
+func TestBindMountsAreNotVolumes(t *testing.T) {
+	got := derive(t,
+		`{"Config":{"Image":"web"},"HostConfig":{"Binds":["/srv/web:/srv"]},"Mounts":[{"Type":"bind","Destination":"/srv"}]}`,
+		`{"Config":{}}`)
+	host := got["HostConfig"].(map[string]any)
+	if host["Mounts"] != nil || !reflect.DeepEqual(host["Binds"], []any{"/srv/web:/srv"}) {
+		t.Fatal("a bind mount was rewritten:", host)
+	}
+}
+
+func TestStates(t *testing.T) {
+	var c Container
+	c.State.Running = true
+	if !c.Active() || c.Healthy() {
+		t.Fatal("running without a healthcheck: active, not healthy")
+	}
+	c.State.Health = &struct{ Status string }{"healthy"}
+	if !c.Healthy() {
+		t.Fatal("healthy")
+	}
+	c.State.Paused = true
+	if c.Active() || c.Healthy() {
+		t.Fatal("a paused container serves nothing")
+	}
+	if (&Config{Healthcheck: &Healthcheck{Test: []string{"NONE"}}}).HasHealthcheck() || (&Config{}).HasHealthcheck() {
+		t.Fatal("NONE disables the healthcheck")
+	}
+}
+
+func TestPlatformNames(t *testing.T) {
+	for _, tc := range []struct {
+		p    Platform
+		want string
+	}{
+		{Platform{"linux", "amd64", ""}, "linux/amd64"},
+		{Platform{"linux", "arm64", "v8"}, "linux/arm64/v8"},
+		{Platform{"linux", "", ""}, ""},
+		{Platform{}, ""},
+	} {
+		if got := tc.p.PlatformName(); got != tc.want {
+			t.Error(tc.p, got)
+		}
+	}
+}
+
+func TestManifestIDs(t *testing.T) {
+	var c Container
+	var i Image
+	c.Image, i.ID = "sha256:config", "sha256:config"
+	if c.ManifestID() != "sha256:config" || i.ManifestID() != "sha256:config" {
+		t.Fatal("classic store: the image ID identifies the content")
+	}
+	if err := json.Unmarshal([]byte(`{"ImageManifestDescriptor":{"Digest":"sha256:child"}}`), &c); err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal([]byte(`{"Descriptor":{"Digest":"sha256:child"}}`), &i); err != nil {
+		t.Fatal(err)
+	}
+	if c.ManifestID() != "sha256:child" || i.ManifestID() != "sha256:child" {
+		t.Fatal("containerd store: the platform manifest identifies the content")
+	}
+}
+
+func TestRawJSONPanicsOnWhatCannotBeEncoded(t *testing.T) {
+	defer func() {
+		if recover() == nil {
+			t.Fatal("no panic")
+		}
+	}()
+	rawJSON(make(chan int))
+}
