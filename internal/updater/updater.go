@@ -346,7 +346,6 @@ func (u *Updater) check(ctx context.Context, name string) (string, bool, error) 
 			return image, false, errLateStop
 		}
 	}
-
 	switch {
 	case ref.Digest != "", localImageID(image, c.Image):
 		u.note(name, "pinned", image)
