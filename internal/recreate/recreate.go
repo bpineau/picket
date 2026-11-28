@@ -1,216 +1,315 @@
-// Package recreate derives Docker create requests from inspect data.
-// Runtime addresses and image defaults must not become operator settings.
+// Package recreate derives the create request of a replacement container from
+// the inspect of the old one. It is a pure function of daemon data: runtime
+// state and image defaults must never become settings of the replacement.
 package recreate
 
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"maps"
 	"reflect"
 	"slices"
 	"strings"
 )
 
-// Healthcheck is the image health command and its Docker timing options.
+// Healthcheck is a container health command and its timing, in nanoseconds.
 type Healthcheck struct {
-	Test                                          []string `json:",omitempty"`
-	Interval, Timeout, StartPeriod, StartInterval int64    `json:",omitempty"`
-	Retries                                       int      `json:",omitempty"`
+	Test          []string `json:",omitempty"`
+	Interval      int64    `json:",omitempty"`
+	Timeout       int64    `json:",omitempty"`
+	StartPeriod   int64    `json:",omitempty"`
+	StartInterval int64    `json:",omitempty"`
+	Retries       int      `json:",omitempty"`
 }
 
-// Config contains the portable container configuration in an Engine inspect.
+// Config is the part of a container's inspected configuration that can be
+// submitted again on creation. A field missing here is dropped on purpose:
+// it is either runtime state or set by the daemon.
 type Config struct {
-	Image                                                                               string              `json:",omitempty"`
-	Hostname, Domainname, User, WorkingDir, StopSignal, MacAddress                      string              `json:",omitempty"`
-	AttachStdin, AttachStdout, AttachStderr, Tty, OpenStdin, StdinOnce, NetworkDisabled bool                `json:",omitempty"`
-	Env, Shell, OnBuild                                                                 []string            `json:",omitempty"`
-	Cmd, Entrypoint                                                                     *[]string           `json:",omitempty"`
-	Labels                                                                              map[string]string   `json:",omitempty"`
-	ExposedPorts, Volumes                                                               map[string]struct{} `json:",omitempty"`
-	Healthcheck                                                                         *Healthcheck        `json:",omitempty"`
-	StopTimeout                                                                         *int                `json:",omitempty"`
+	Image           string              `json:",omitempty"`
+	Hostname        string              `json:",omitempty"`
+	Domainname      string              `json:",omitempty"`
+	User            string              `json:",omitempty"`
+	WorkingDir      string              `json:",omitempty"`
+	StopSignal      string              `json:",omitempty"`
+	MacAddress      string              `json:",omitempty"`
+	AttachStdin     bool                `json:",omitempty"`
+	AttachStdout    bool                `json:",omitempty"`
+	AttachStderr    bool                `json:",omitempty"`
+	Tty             bool                `json:",omitempty"`
+	OpenStdin       bool                `json:",omitempty"`
+	StdinOnce       bool                `json:",omitempty"`
+	NetworkDisabled bool                `json:",omitempty"`
+	Env             []string            `json:",omitempty"`
+	Shell           []string            `json:",omitempty"`
+	OnBuild         []string            `json:",omitempty"`
+	Cmd             *[]string           `json:",omitempty"`
+	Entrypoint      *[]string           `json:",omitempty"`
+	Labels          map[string]string   `json:",omitempty"`
+	ExposedPorts    map[string]struct{} `json:",omitempty"`
+	Volumes         map[string]struct{} `json:",omitempty"`
+	Healthcheck     *Healthcheck        `json:",omitempty"`
+	StopTimeout     *int                `json:",omitempty"`
 }
 
-// Endpoint contains only the network settings accepted on creation.
+// HasHealthcheck reports whether the configuration defines a health command.
+func (c *Config) HasHealthcheck() bool {
+	h := c.Healthcheck
+	return h != nil && len(h.Test) > 0 && h.Test[0] != "NONE"
+}
+
+// Endpoint is the part of a network endpoint that can be submitted again on
+// creation; the daemon assigns the rest (endpoint ID, dynamic address,
+// gateway, MAC address).
 type Endpoint struct {
-	Aliases, Links []string          `json:",omitempty"`
-	DriverOpts     map[string]string `json:",omitempty"`
-	IPAMConfig     *struct {
-		IPv4Address, IPv6Address string   `json:",omitempty"`
-		LinkLocalIPs             []string `json:",omitempty"`
+	Aliases    []string          `json:",omitempty"`
+	Links      []string          `json:",omitempty"`
+	DriverOpts map[string]string `json:",omitempty"`
+	IPAMConfig *struct {
+		IPv4Address  string   `json:",omitempty"`
+		IPv6Address  string   `json:",omitempty"`
+		LinkLocalIPs []string `json:",omitempty"`
 	} `json:",omitempty"`
 }
 
-// Container holds the daemon's effective configuration and observed state.
+// Container is a container inspect: its configuration and observed state.
+// HostConfig stays raw so that every host setting is submitted again as is.
 type Container struct {
-	ID, Name, Image string
-	Config          *Config
-	HostConfig      map[string]json.RawMessage
-	Mounts          []struct {
-		Type, Name, Destination string
-		RW                      bool
+	ID         string
+	Name       string // with Docker's leading slash
+	Image      string // image ID
+	Config     *Config
+	HostConfig map[string]json.RawMessage
+	Mounts     []struct {
+		Type        string
+		Name        string
+		Destination string
+		RW          bool
 	}
-	NetworkSettings struct{ Networks map[string]Endpoint }
-	State           struct {
+	NetworkSettings struct {
+		Networks map[string]Endpoint
+	}
+	State struct {
 		Running bool
 		Health  *struct{ Status string }
 	}
 	RestartCount int
 }
 
-// Image holds image defaults, identity and local registry digests.
+// Healthy reports whether the container runs and its healthcheck passes.
+func (c *Container) Healthy() bool {
+	return c.State.Running && c.State.Health != nil && c.State.Health.Status == "healthy"
+}
+
+// Image is an image inspect: its ID, the defaults it gives its containers,
+// and the registry digests it is known by.
 type Image struct {
 	ID          string
 	Config      *Config
 	RepoDigests []string
 }
 
-func overrides[V comparable](effective, defaults map[string]V) map[string]V {
-	out := maps.Clone(effective)
-	maps.DeleteFunc(out, func(k string, v V) bool { d, ok := defaults[k]; return ok && d == v })
-	return out
-}
-
-// Derive builds the request without changing either inspected object.
+// Derive returns the create request for a replacement of old, running its
+// image reference again: old's configuration minus the defaults of its image
+// (so that the new image's defaults apply), its host configuration as is, its
+// volumes, and its network endpoints without runtime fields. Neither argument
+// is modified.
 func Derive(old Container, image Image) ([]byte, error) {
 	if old.Config == nil || image.Config == nil || old.HostConfig == nil {
 		return nil, errors.New("incomplete inspect configuration")
 	}
-	var autoRemove bool
-	if raw := old.HostConfig["AutoRemove"]; raw != nil {
-		if err := json.Unmarshal(raw, &autoRemove); err != nil {
-			return nil, err
-		}
+	autoRemove, err := hostField[bool](old.HostConfig, "AutoRemove")
+	if err != nil {
+		return nil, err
 	}
 	if autoRemove {
-		return nil, errors.New("cannot stop an auto-remove container safely")
+		// Stopping it would delete it, and with it the rollback copy.
+		return nil, errors.New("cannot replace an auto-remove container safely")
 	}
-	c, d := *old.Config, image.Config
-	defaults := make(map[string]bool, len(d.Env))
-	for _, v := range d.Env {
-		defaults[v] = true
-	}
-	c.Env = slices.DeleteFunc(slices.Clone(c.Env), func(s string) bool { return defaults[s] })
-	c.Labels = overrides(c.Labels, d.Labels)
-	c.Volumes = overrides(c.Volumes, d.Volumes)
-	c.ExposedPorts = overrides(c.ExposedPorts, d.ExposedPorts)
-	if reflect.DeepEqual(c.Cmd, d.Cmd) {
-		c.Cmd = nil
-	}
-	if reflect.DeepEqual(c.Entrypoint, d.Entrypoint) {
-		c.Entrypoint = nil
-	}
-	if reflect.DeepEqual(c.Healthcheck, d.Healthcheck) {
-		c.Healthcheck = nil
-	}
-	if slices.Equal(c.Shell, d.Shell) {
-		c.Shell = nil
-	}
-	if slices.Equal(c.OnBuild, d.OnBuild) {
-		c.OnBuild = nil
-	}
-	if c.User == d.User {
-		c.User = ""
-	}
-	if c.StopSignal == d.StopSignal {
-		c.StopSignal = ""
-	}
-	if c.WorkingDir == d.WorkingDir {
-		c.WorkingDir = ""
-	}
-	if len(old.ID) >= 12 && c.Hostname == old.ID[:12] {
-		c.Hostname = ""
+	config := withoutDefaults(*old.Config, *image.Config)
+	if len(old.ID) >= 12 && config.Hostname == old.ID[:12] {
+		config.Hostname = "" // Docker's default; the replacement gets its own
 	}
 	host := maps.Clone(old.HostConfig)
 	if err := preserveVolumes(old, host); err != nil {
 		return nil, err
 	}
-	var mode string
-	if raw := host["NetworkMode"]; raw != nil {
-		if err := json.Unmarshal(raw, &mode); err != nil {
-			return nil, err
-		}
-	}
-	type networks struct{ EndpointsConfig map[string]Endpoint }
-	var network *networks
-	if len(old.NetworkSettings.Networks) > 0 && mode != "host" && mode != "none" && !strings.HasPrefix(mode, "container:") {
-		network = &networks{old.NetworkSettings.Networks}
+	networking, err := endpoints(old)
+	if err != nil {
+		return nil, err
 	}
 	return json.Marshal(struct {
 		Config
 		HostConfig       map[string]json.RawMessage
-		NetworkingConfig *networks `json:",omitempty"`
-	}{c, host, network})
+		NetworkingConfig *networkingConfig `json:",omitempty"`
+	}{config, host, networking})
 }
 
+// withoutDefaults removes from c every value equal to its image's default d.
+// An operator value that happens to equal the default is removed too: the two
+// cannot be told apart.
+func withoutDefaults(c, d Config) Config {
+	inherited := make(map[string]bool, len(d.Env))
+	for _, v := range d.Env {
+		inherited[v] = true
+	}
+	c.Env = slices.DeleteFunc(slices.Clone(c.Env), func(v string) bool { return inherited[v] })
+	c.Labels = overrides(c.Labels, d.Labels)
+	c.Volumes = overrides(c.Volumes, d.Volumes)
+	c.ExposedPorts = overrides(c.ExposedPorts, d.ExposedPorts)
+	clearIfEqual(&c.Cmd, d.Cmd)
+	clearIfEqual(&c.Entrypoint, d.Entrypoint)
+	clearIfEqual(&c.Healthcheck, d.Healthcheck)
+	clearIfEqual(&c.Shell, d.Shell)
+	clearIfEqual(&c.OnBuild, d.OnBuild)
+	clearIfEqual(&c.User, d.User)
+	clearIfEqual(&c.StopSignal, d.StopSignal)
+	clearIfEqual(&c.WorkingDir, d.WorkingDir)
+	return c
+}
+
+// overrides returns the entries of effective that are not the image's own.
+func overrides[V comparable](effective, defaults map[string]V) map[string]V {
+	out := maps.Clone(effective)
+	maps.DeleteFunc(out, func(k string, v V) bool {
+		d, ok := defaults[k]
+		return ok && d == v
+	})
+	return out
+}
+
+// clearIfEqual resets *field to its zero value when it equals the default.
+func clearIfEqual[T any](field *T, def T) {
+	if reflect.DeepEqual(*field, def) {
+		var zero T
+		*field = zero
+	}
+}
+
+// hostField decodes one HostConfig field, the zero value when it is absent.
+func hostField[T any](host map[string]json.RawMessage, key string) (T, error) {
+	var v T
+	raw := host[key]
+	if raw == nil {
+		return v, nil
+	}
+	if err := json.Unmarshal(raw, &v); err != nil {
+		return v, fmt.Errorf("HostConfig.%s: %w", key, err)
+	}
+	return v, nil
+}
+
+type networkingConfig struct {
+	EndpointsConfig map[string]Endpoint
+}
+
+// endpoints returns the network endpoints to create, or nil when the network
+// mode shares another namespace (host, none, container:<id>) and so accepts
+// none.
+func endpoints(old Container) (*networkingConfig, error) {
+	mode, err := hostField[string](old.HostConfig, "NetworkMode")
+	if err != nil {
+		return nil, err
+	}
+	shared := mode == "host" || mode == "none" || strings.HasPrefix(mode, "container:")
+	if shared || len(old.NetworkSettings.Networks) == 0 {
+		return nil, nil
+	}
+	return &networkingConfig{old.NetworkSettings.Networks}, nil
+}
+
+// preserveVolumes makes every volume of old explicit in host, so that the
+// replacement mounts the same volumes instead of fresh anonymous ones: Docker
+// allocates a new anonymous volume for a mount that names no source. It
+// rewrites destination-only Binds and source-less volume Mounts, and adds a
+// volume Mount for each remaining volume of old, such as one declared by the
+// image.
 func preserveVolumes(old Container, host map[string]json.RawMessage) error {
-	volumes := map[string]string{}
-	for _, v := range old.Mounts {
-		if v.Type == "volume" {
-			if v.Name == "" || v.Destination == "" {
-				return errors.New("incomplete volume inspect")
-			}
-			volumes[v.Destination] = v.Name
+	volumes := map[string]string{} // destination -> volume name
+	for _, m := range old.Mounts {
+		if m.Type != "volume" {
+			continue
 		}
+		if m.Name == "" || m.Destination == "" {
+			return errors.New("incomplete volume inspect")
+		}
+		volumes[m.Destination] = m.Name
 	}
 	covered := map[string]bool{}
-	var binds []string
-	if raw := host["Binds"]; raw != nil {
-		if err := json.Unmarshal(raw, &binds); err != nil {
-			return err
-		}
+
+	binds, err := hostField[[]string](host, "Binds")
+	if err != nil {
+		return err
 	}
 	for i, b := range binds {
-		first, rest, split := strings.Cut(b, ":")
-		if source := volumes[first]; source != "" && (!split || !strings.HasPrefix(rest, "/")) {
-			// A destination alone, optionally with modes, allocates a fresh volume.
-			binds[i] = source + ":" + b
+		first, rest, hasColon := strings.Cut(b, ":")
+		// "/dst" and "/dst:ro" name no source; "src:/dst[:mode]" does.
+		destinationOnly := !hasColon || !strings.HasPrefix(rest, "/")
+		if name := volumes[first]; name != "" && destinationOnly {
+			binds[i] = name + ":" + b
 			covered[first] = true
-		} else if split {
-			dest, _, _ := strings.Cut(rest, ":")
-			covered[dest] = true
+		} else if hasColon {
+			destination, _, _ := strings.Cut(rest, ":")
+			covered[destination] = true
 		}
 	}
 	if len(binds) > 0 {
-		host["Binds"], _ = json.Marshal(binds)
+		host["Binds"] = rawJSON(binds)
 	}
-	var mounts []json.RawMessage
-	if raw := host["Mounts"]; raw != nil {
-		if err := json.Unmarshal(raw, &mounts); err != nil {
-			return err
-		}
+
+	mounts, err := hostField[[]json.RawMessage](host, "Mounts")
+	if err != nil {
+		return err
 	}
 	for i, raw := range mounts {
 		var m struct{ Type, Source, Target string }
 		if err := json.Unmarshal(raw, &m); err != nil {
-			return err
-		}
-		if m.Type == "volume" && m.Source == "" {
-			source := volumes[m.Target]
-			if source == "" {
-				return errors.New("missing source for anonymous mount")
-			}
-			var opts map[string]json.RawMessage
-			if err := json.Unmarshal(raw, &opts); err != nil {
-				return err
-			}
-			opts["Source"], _ = json.Marshal(source)
-			mounts[i], _ = json.Marshal(opts)
+			return fmt.Errorf("HostConfig.Mounts: %w", err)
 		}
 		covered[m.Target] = true
-	}
-	for _, v := range old.Mounts {
-		if v.Type != "volume" || covered[v.Destination] {
+		if m.Type != "volume" || m.Source != "" {
 			continue
 		}
-		raw, _ := json.Marshal(struct {
-			Type, Source, Target string
-			ReadOnly             bool
-		}{"volume", v.Name, v.Destination, !v.RW})
-		mounts = append(mounts, raw)
+		name := volumes[m.Target]
+		if name == "" {
+			return errors.New("missing source for anonymous mount")
+		}
+		if mounts[i], err = setField(raw, "Source", name); err != nil {
+			return err
+		}
+	}
+	for _, v := range old.Mounts {
+		if v.Type == "volume" && !covered[v.Destination] {
+			mounts = append(mounts, rawJSON(struct {
+				Type, Source, Target string
+				ReadOnly             bool
+			}{"volume", v.Name, v.Destination, !v.RW}))
+		}
 	}
 	if len(mounts) > 0 {
-		host["Mounts"], _ = json.Marshal(mounts)
+		host["Mounts"] = rawJSON(mounts)
 	}
 	return nil
+}
+
+// setField returns the JSON object raw with key set to value, keeping every
+// other field byte for byte.
+func setField(raw json.RawMessage, key string, value any) (json.RawMessage, error) {
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &fields); err != nil {
+		return nil, err
+	}
+	fields[key] = rawJSON(value)
+	return rawJSON(fields), nil
+}
+
+// rawJSON encodes values that cannot fail to encode (strings, bools, and
+// structures of them).
+func rawJSON(v any) json.RawMessage {
+	b, err := json.Marshal(v)
+	if err != nil {
+		panic(err)
+	}
+	return b
 }

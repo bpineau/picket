@@ -104,7 +104,8 @@ func read(path string) (config, error) {
 	defer f.Close()
 	const max = 1 << 20
 	b, err := io.ReadAll(io.LimitReader(f, max+1))
-	if err != nil || len(b) > max || !strings.HasPrefix(strings.TrimSpace(string(b)), "{") || json.Unmarshal(b, &cfg) != nil {
+	object := strings.HasPrefix(strings.TrimSpace(string(b)), "{")
+	if err != nil || len(b) > max || !object || json.Unmarshal(b, &cfg) != nil {
 		return cfg, errors.New("invalid or oversized Docker config.json")
 	}
 	return cfg, nil
