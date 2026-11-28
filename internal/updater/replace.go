@@ -67,7 +67,7 @@ func (u *Updater) replace(ctx context.Context, name string, old recreate.Contain
 	}
 
 	u.step(name, "create")
-	if newID, err = u.docker.Create(ctx, name, oldImage.Platform(), body); err != nil {
+	if newID, err = u.docker.Create(ctx, name, oldImage.PlatformName(), body); err != nil {
 		return fail("create", err)
 	}
 	if newID == old.ID {
@@ -77,7 +77,7 @@ func (u *Updater) replace(ctx context.Context, name string, old recreate.Contain
 	// The image can be retagged between the pull and the create: never start
 	// a container that does not run the image that was just pulled.
 	created, err := u.docker.Inspect(ctx, newID)
-	if err == nil && (created.ID != newID || created.Image != fresh.ID || created.Name != "/"+name) {
+	if err == nil && (created.ID != newID || created.ManifestID() != fresh.ManifestID() || created.Name != "/"+name) {
 		err = errors.New("created container does not run the pulled image under the watched name")
 	}
 	if err != nil {
@@ -384,11 +384,11 @@ func (u *Updater) takeover(ctx context.Context, name string, self recreate.Conta
 	if err != nil {
 		return err
 	}
-	previous, err := u.docker.Image(ctx, old.Image)
+	previous, err := u.docker.ContainerImage(ctx, old)
 	if err != nil {
 		return err
 	}
-	fresh, err := u.docker.Image(ctx, self.Image)
+	fresh, err := u.docker.ContainerImage(ctx, self)
 	if err != nil {
 		return err
 	}

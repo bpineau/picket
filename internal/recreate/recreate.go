@@ -76,6 +76,10 @@ type Endpoint struct {
 // Container is a container inspect: its configuration and observed state.
 // HostConfig stays raw so that every host setting is submitted again as is.
 type Container struct {
+	ImageManifestDescriptor *struct {
+		Digest   string
+		Platform *Platform
+	}
 	ID         string
 	Name       string // with Docker's leading slash
 	Image      string // image ID
@@ -114,25 +118,48 @@ func (c *Container) Healthy() bool {
 // Image is an image inspect: its ID, the defaults it gives its containers,
 // and the registry digests it is known by.
 type Image struct {
-	ID           string
-	Config       *Config
-	RepoDigests  []string
-	Os           string
-	Architecture string
-	Variant      string
+	ID          string
+	Config      *Config
+	RepoDigests []string
+	Platform
+	Descriptor *struct{ Digest string }
 }
 
-// Platform returns the image's platform as Docker's platform parameter
-// expects it, such as linux/arm64/v8, or "" when the image does not say.
-func (i *Image) Platform() string {
-	if i.Os == "" || i.Architecture == "" {
+// ManifestID identifies the content Docker selected for this container. In
+// the classic store Image is the config ID. In the containerd store Image
+// may name the entire index, even when a particular variant was selected.
+func (c *Container) ManifestID() string {
+	if c.ImageManifestDescriptor != nil {
+		return c.ImageManifestDescriptor.Digest
+	}
+	return c.Image
+}
+
+// ManifestID returns the corresponding identity from an image inspect.
+func (i *Image) ManifestID() string {
+	if i.Descriptor != nil {
+		return i.Descriptor.Digest
+	}
+	return i.ID
+}
+
+// Platform identifies a Linux image variant in an OCI index.
+type Platform struct {
+	Os           string `json:"os"`
+	Architecture string `json:"architecture"`
+	Variant      string `json:"variant,omitempty"`
+}
+
+// PlatformName formats a platform for Docker pull and create requests.
+func (p Platform) PlatformName() string {
+	if p.Os == "" || p.Architecture == "" {
 		return ""
 	}
-	p := i.Os + "/" + i.Architecture
-	if i.Variant != "" {
-		p += "/" + i.Variant
+	s := p.Os + "/" + p.Architecture
+	if p.Variant != "" {
+		s += "/" + p.Variant
 	}
-	return p
+	return s
 }
 
 // Derive returns the create request for a replacement of old, running its

@@ -360,7 +360,7 @@ func (u *Updater) check(ctx context.Context, name string) (string, bool, error) 
 	}
 	delete(u.noted, name)
 
-	old, err := u.docker.Image(ctx, c.Image)
+	old, err := u.docker.ContainerImage(ctx, c)
 	if err != nil {
 		return image, false, err
 	}
@@ -385,7 +385,7 @@ func (u *Updater) check(ctx context.Context, name string) (string, bool, error) 
 		return image, false, nil
 	}
 
-	platform := old.Platform()
+	platform := old.PlatformName()
 	if platform == "" {
 		return image, false, errors.New("cannot determine the running image's platform")
 	}
@@ -393,17 +393,21 @@ func (u *Updater) check(ctx context.Context, name string) (string, bool, error) 
 	if err != nil {
 		return image, false, err
 	}
-	fresh, err := u.docker.Image(ctx, image)
+	var selection *recreate.Platform
+	if c.ImageManifestDescriptor != nil {
+		selection = &old.Platform
+	}
+	fresh, err := u.docker.Image(ctx, image, selection)
 	if err != nil {
 		return image, false, err
 	}
 	if !registry.ContainsDigest(fresh.RepoDigests, to) {
 		return image, false, errors.New("tag no longer identifies the pulled manifest")
 	}
-	if fresh.Platform() != platform {
+	if fresh.Platform != old.Platform {
 		return image, false, errors.New("tag does not identify the pulled platform")
 	}
-	if fresh.ID == old.ID {
+	if fresh.ManifestID() == old.ManifestID() {
 		// The tag now names another manifest of the same image, as when a
 		// multi-platform index changes for another platform only.
 		delete(u.blocked, name)

@@ -20,6 +20,7 @@ func TestAllowList(t *testing.T) {
 	}{
 		{"GET", "/_ping", true},
 		{"GET", "/version", true},
+		{"GET", "/info", true},
 		{"GET", "/containers/json", true},
 		{"GET", "/containers/web/json", true},
 		{"GET", "/images/example.com/api/web:latest/json", true},

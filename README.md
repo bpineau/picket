@@ -45,12 +45,18 @@ Docker assigns fresh endpoint IDs and dynamic addresses.
 
 ## Engine socket permissions
 
-The client checks API 1.44 against the daemon's minimum and maximum.
+The client checks that the daemon supports API 1.44. Mutations use that
+version. On daemons that support API 1.49, container and image inspections
+use 1.49 to identify the platform-specific manifest. On older daemons picket
+checks the storage driver at startup. The classic store works with 1.44.
+The containerd image store requires 1.49 because a container's image ID
+can identify an index shared by several architectures.
+
 Only ping and version are unversioned. The complete method and path list is:
 
 | Method | Paths |
 | --- | --- |
-| GET | `/_ping`, `/version`, `/containers/json` (filtered by name) |
+| GET | `/_ping`, `/version`, `/info` (older daemons only), `/containers/json` (filtered by name) |
 | GET | `/containers/{name-or-id}/json`, `/images/{id-or-reference}/json` |
 | POST | `/images/create`, `/containers/create` |
 | POST | `/containers/{id}/stop`, `/containers/{id}/rename`, `/containers/{id}/start` |

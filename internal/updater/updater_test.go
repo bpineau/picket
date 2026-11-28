@@ -11,6 +11,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"slices"
@@ -77,7 +78,7 @@ func setup(t *testing.T) *fixture {
 	t.Cleanup(func() { os.RemoveAll(dir) })
 	path := filepath.Join(dir, "s")
 	s := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		full := strings.TrimPrefix(r.URL.Path, "/v1.44")
+		full := strings.TrimPrefix(strings.TrimPrefix(r.URL.Path, "/v1.44"), "/v1.49")
 		if full != "/_ping" && full != "/version" && full == r.URL.Path {
 			t.Error("missing API version", full)
 		}
@@ -850,5 +851,47 @@ func TestSelfStartWithLostReplies(t *testing.T) {
 	)
 	if _, _, err := f.u.check(t.Context(), "web"); err != nil || !f.u.stopping {
 		t.Fatal(err)
+	}
+}
+
+func TestContainerdUpdateSelectsTheRunningManifest(t *testing.T) {
+	f := setup(t)
+	f.calls = []call{get("/_ping", "OK"), get("/version", `{"ApiVersion":"1.49","MinAPIVersion":"1.44"}`)}
+	if err := f.u.docker.Check(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	// Both variants have the same index ID. The original container records
+	// which child manifest it uses. Docker returns that child when asked
+	// to inspect the index for this platform.
+	child := prevDigest
+	desc := `"ImageManifestDescriptor":{"Digest":"` + child + `","Platform":{"os":"linux","architecture":"arm64"}},`
+	running := strings.Replace(f.container(oldID, "web", true, ""), "{", "{"+desc, 1)
+	image := strings.Replace(f.image(child, prevDigest), "{", `{"Descriptor":{"Digest":"`+child+`"},`, 1)
+	q := "?platform=" + url.QueryEscape(`{"os":"linux","architecture":"arm64"}`)
+	f.calls = append(f.calls, get("/containers/json", "[]"), get("/containers/web/json", running),
+		get("/images/"+oldImage+"/json"+q, image), f.pull()[0],
+		get("/images/"+f.ref+"/json"+q, strings.ReplaceAll(image, prevDigest, nextDigest)),
+		// An operator paused the container after both platform-specific inspects.
+		get("/containers/"+oldID+"/json", strings.Replace(running, `"Running":true`, `"Running":true,"Paused":true`, 1)),
+	)
+	if _, _, err := f.u.check(t.Context(), "web"); err == nil || !strings.Contains(err.Error(), "changed during pull") {
+		t.Fatal(err)
+	}
+}
+
+func TestOlderEngineRequiresAClassicStore(t *testing.T) {
+	for _, tc := range []struct {
+		driver string
+		ok     bool
+	}{
+		{`[["Backing Filesystem","extfs"]]`, true},
+		{`[["driver-type","io.containerd.snapshotter.v1"]]`, false},
+	} {
+		f := setup(t)
+		f.calls = []call{get("/_ping", "OK"), get("/version", `{"ApiVersion":"1.44","MinAPIVersion":"1.24"}`),
+			get("/info", `{"DriverStatus":`+tc.driver+`}`)}
+		if err := f.u.docker.Check(t.Context()); (err == nil) != tc.ok {
+			t.Fatal(err)
+		}
 	}
 }

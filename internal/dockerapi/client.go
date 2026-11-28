@@ -1,5 +1,5 @@
 // Package dockerapi is picket's only access to the Docker Engine. Every request
-// goes to one Unix socket, under one pinned API version, and only to the
+// goes to one Unix socket, using fixed API versions, and only to the
 // methods and paths that allowed accepts: everything picket can do to the
 // host is listed in that function.
 package dockerapi
@@ -49,7 +49,10 @@ type Status int
 func (s Status) Error() string { return fmt.Sprintf("daemon answered HTTP %d", int(s)) }
 
 // Client talks only to the daemon at its configured socket.
-type Client struct{ http *http.Client }
+type Client struct {
+	http            *http.Client
+	platformInspect bool // API 1.49 can inspect a particular image variant
+}
 
 // New returns a client for the socket at path. It never follows redirects and
 // never uses a proxy.
@@ -62,7 +65,7 @@ func New(path string) *Client {
 		MaxResponseHeaderBytes: 32 << 10,
 		ResponseHeaderTimeout:  5 * time.Minute,
 	}
-	return &Client{&http.Client{
+	return &Client{http: &http.Client{
 		Transport:     transport,
 		Timeout:       30 * time.Minute, // bounds a pull, the longest call
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
@@ -74,7 +77,7 @@ func New(path string) *Client {
 // path must be a full ID, never a name the daemon would resolve.
 func allowed(method, path string) bool {
 	switch method + " " + path {
-	case "GET /_ping", "GET /version", "GET /containers/json",
+	case "GET /_ping", "GET /version", "GET /info", "GET /containers/json",
 		"POST /containers/create", "POST /images/create":
 		return true
 	}
@@ -113,7 +116,11 @@ func (c *Client) request(ctx context.Context, method, path string, query url.Val
 	}
 	route := path
 	if path != "/_ping" && path != "/version" {
-		route = "/v" + Version + path
+		version := Version
+		if c.platformInspect && method == "GET" && strings.HasSuffix(path, "/json") && path != "/containers/json" {
+			version = "1.49"
+		}
+		route = "/v" + version + path
 	}
 	u := url.URL{Scheme: "http", Host: "docker", Path: route, RawQuery: query.Encode()}
 	req, err := http.NewRequestWithContext(ctx, method, u.String(), bytes.NewReader(body))
@@ -203,6 +210,18 @@ func (c *Client) Check(ctx context.Context) error {
 	if lo > pinned || hi < pinned {
 		return fmt.Errorf("daemon supports Engine API 1.%d to 1.%d, not %s", lo, hi, Version)
 	}
+	c.platformInspect = hi >= 49
+	if !c.platformInspect {
+		// Older APIs omit the container's platform-specific manifest. A
+		// classic store has one image per ID, so that omission is harmless.
+		var info struct{ DriverStatus [][2]string }
+		if err := c.call(ctx, "GET", "/info", nil, nil, &info); err != nil {
+			return err
+		}
+		if slices.Contains(info.DriverStatus, [2]string{"driver-type", "io.containerd.snapshotter.v1"}) {
+			return errors.New("the containerd image store requires Engine API 1.49 to identify the running platform")
+		}
+	}
 	return nil
 }
 
@@ -252,13 +271,43 @@ func (c *Client) Inspect(ctx context.Context, nameOrID string) (recreate.Contain
 	return o, nil
 }
 
-// Image reads an image by ID or reference.
-func (c *Client) Image(ctx context.Context, ref string) (recreate.Image, error) {
+// ContainerImage reads the defaults of the variant the container actually
+// runs. On a multi-platform store the container's image ID can name an index.
+func (c *Client) ContainerImage(ctx context.Context, container recreate.Container) (recreate.Image, error) {
+	manifest := container.ImageManifestDescriptor
+	var platform *recreate.Platform
+	if manifest != nil {
+		platform = manifest.Platform
+		if !imageID.MatchString(manifest.Digest) || (platform != nil && platform.PlatformName() == "") ||
+			(platform == nil && manifest.Digest != container.Image) {
+			return recreate.Image{}, errors.New("cannot identify the running manifest's platform")
+		}
+	}
+	img, err := c.Image(ctx, container.Image, platform)
+	if err == nil && (img.ManifestID() != container.ManifestID() || (img.Descriptor != nil && manifest == nil)) {
+		return recreate.Image{}, errors.New("cannot identify the running image")
+	}
+	return img, err
+}
+
+// Image reads an image by ID or reference, optionally selecting a variant.
+func (c *Client) Image(ctx context.Context, ref string, platform *recreate.Platform) (recreate.Image, error) {
 	var o recreate.Image
-	if err := c.call(ctx, "GET", "/images/"+ref+"/json", nil, nil, &o); err != nil {
+	var query url.Values
+	if platform != nil {
+		value, err := json.Marshal(platform)
+		if err != nil {
+			return o, err
+		}
+		query = url.Values{"platform": {string(value)}}
+	}
+	if err := c.call(ctx, "GET", "/images/"+ref+"/json", query, nil, &o); err != nil {
 		return o, err
 	}
-	if !imageID.MatchString(o.ID) || o.Config == nil {
+	if platform != nil && (o.Os != platform.Os || o.Architecture != platform.Architecture || (platform.Variant != "" && o.Variant != platform.Variant)) {
+		return o, errors.New("daemon returned a different image platform")
+	}
+	if !imageID.MatchString(o.ID) || !imageID.MatchString(o.ManifestID()) || o.Config == nil {
 		return o, fmt.Errorf("incomplete inspect of image %s", ref)
 	}
 	return o, nil
