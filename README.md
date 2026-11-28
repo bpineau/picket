@@ -205,9 +205,12 @@ docker buildx imagetools inspect --raw "ghcr.io/example/picket@${PICKET_IMAGE_DI
   jq -er '.annotations["io.picket.seccomp"]' > picket-seccomp.json
 ```
 
-The workflow run has binary artifacts with SHA-256 sums, idle memory and
-the seccomp file. Its job summary records the image digest. Check out the
-release tag, then reproduce a Linux binary with Go 1.27.4:
+The release job pushes the image by digest, without a tag, extracts both
+binaries from the pushed image and checks them against the tested ones, and
+only then gives the release tag to that exact index. The workflow run has
+binary artifacts with SHA-256 sums, idle memory and the seccomp file. Its job
+summary records the image digest. Check out the release tag, then reproduce a
+Linux binary with the Go version of the `toolchain` line in `go.mod`:
 
 ```sh
 CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -buildvcs=false \
