@@ -76,6 +76,15 @@ func Derive(old Container, image Image) ([]byte, error) {
 	if old.Config == nil || image.Config == nil || old.HostConfig == nil {
 		return nil, errors.New("incomplete inspect configuration")
 	}
+	var autoRemove bool
+	if raw := old.HostConfig["AutoRemove"]; raw != nil {
+		if err := json.Unmarshal(raw, &autoRemove); err != nil {
+			return nil, err
+		}
+	}
+	if autoRemove {
+		return nil, errors.New("cannot stop an auto-remove container safely")
+	}
 	c, d := *old.Config, image.Config
 	c.Env = slices.DeleteFunc(slices.Clone(c.Env), func(s string) bool { return slices.Contains(d.Env, s) })
 	c.Labels = overrides(c.Labels, d.Labels)
@@ -150,10 +159,28 @@ func preserveVolumes(old Container, host map[string]json.RawMessage) error {
 			return err
 		}
 	}
-	for _, raw := range mounts {
-		var m struct{ Target string }
+	for i, raw := range mounts {
+		var m struct{ Type, Source, Target string }
 		if err := json.Unmarshal(raw, &m); err != nil {
 			return err
+		}
+		if m.Type == "volume" && m.Source == "" {
+			var source string
+			for _, v := range old.Mounts {
+				if v.Type == "volume" && v.Destination == m.Target {
+					source = v.Name
+				}
+			}
+			if source == "" {
+				return errors.New("missing source for anonymous mount")
+			}
+			var opts map[string]json.RawMessage
+			if err := json.Unmarshal(raw, &opts); err != nil {
+				return err
+			}
+			opts["Source"], _ = json.Marshal(source)
+			mounts[i], _ = json.Marshal(opts)
+			host["Mounts"], _ = json.Marshal(mounts)
 		}
 		covered[m.Target] = true
 	}

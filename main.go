@@ -5,6 +5,11 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"github.com/bpineau/picket/internal/credentials"
+	"github.com/bpineau/picket/internal/dockerapi"
+	"github.com/bpineau/picket/internal/registry"
+	"github.com/bpineau/picket/internal/roots"
+	"github.com/bpineau/picket/internal/updater"
 	"io"
 	"log/slog"
 	"net/url"
@@ -87,12 +92,21 @@ func run() int {
 		log.Error("error", "container", "", "image", "", "error", err)
 		return 2
 	}
+	realms, err := credentials.ParseRealms(o.realms)
+	if err == nil {
+		err = credentials.Validate(o.config)
+	}
+	if err != nil {
+		log.Error("error", "container", "", "image", "", "error", err)
+		return 2
+	}
 	term := make(chan os.Signal, 1)
 	hup := make(chan os.Signal, 1)
 	signal.Notify(term, syscall.SIGTERM, os.Interrupt)
 	signal.Notify(hup, syscall.SIGHUP)
 	defer signal.Stop(term)
 	defer signal.Stop(hup)
-	log.Info("start", "version", version, "containers", strings.Join(o.names, ","), "interval", o.interval, "api_version", "1.44")
-	return 0
+	log.Info("start", "version", version, "containers", strings.Join(o.names, ","), "interval", o.interval, "api_version", dockerapi.Version)
+	u := updater.New(updater.Options{Names: o.names, Config: o.config, Interval: o.interval, HealthTimeout: o.health, Settle: o.settle, Once: o.once, DryRun: o.dry}, dockerapi.New(o.socket), registry.New(roots.Pool(), realms), log)
+	return u.Run(term, hup)
 }

@@ -77,3 +77,73 @@ For private GHCR packages, use a dedicated token with `read:packages`.
 Public GHCR packages normally work anonymously. Pulls through Docker receive
 only the scoped bearer token obtained by picket. Registry responses and
 credentials are excluded from diagnostics.
+
+## Operation and recovery
+
+picket checks at startup, then sleeps for the interval after each cycle.
+It skips stopped containers and reports digest pins once. For a running
+container it compares the remote manifest digest with the local image's
+RepoDigests. If they differ, it pulls and deploys the digest actually
+received. A locally built image may have no previous manifest digest.
+
+The old container is stopped with its configured signal and timeout, then
+renamed with the suffix `-picket-old`. Its replacement must become healthy
+or, without a healthcheck, stay running through the settle period without a
+restart. An auto-remove container cannot retain a rollback copy and is
+refused. After verification picket removes the previous container and asks
+Docker to remove its image. Shared images stay in use.
+
+On failure, picket removes its failed replacement, restores the old name and
+restarts the original container. Inspect the error field for any failure of
+the recovery steps themselves. A failed digest is blocked in process memory.
+A new digest or `docker kill -s HUP picket` permits another attempt. TERM
+allows an active replacement to finish. Set the stop grace period above the
+health timeout, allowing time for the pull, stop and rollback as well.
+
+After an interruption, inspect both the watched name and its recovery
+container before restoring service. picket reports the leftover on each
+cycle and leaves recovery to the operator. For self-update, the predecessor
+keeps running while renamed. The successor identifies itself from Linux
+mountinfo, verifies its health and removes the running predecessor before
+processing any watched container. While a live successor can still complete
+handover, the predecessor waits. Self-update requires both containers to be
+able to run briefly together (for example, without a shared fixed host port).
+Pin picket by digest to review and deploy each new version manually.
+
+## Log contract
+
+Events are written to stdout with Go's text slog handler. In addition to
+time, level and msg, these keys are stable:
+
+| msg | Keys |
+| --- | --- |
+| start | version, containers, interval, api_version |
+| pinned | container, image |
+| update available | container, image, from, to |
+| recreate | container, step |
+| updated | container, image, from, to, revision, duration |
+| rolled back | container, image, to, step, error |
+| blocked | container, image, to, since, error |
+| error | container, image, error |
+| error cleared | container |
+| leftover | container, action |
+| cycle | checked, updated, failed, next |
+
+`from` and `to` are manifest digests. An unknown previous digest is empty.
+`revision` is the new image's OCI source revision when present. Each cycle
+has a summary, including failures and idle cycles. Persistent failures and
+blocked digests are reported again. For example:
+
+```sh
+docker logs picket | grep 'msg=updated container=api'
+```
+
+## Audit order
+
+Read `main.go` for configuration and signal wiring, then `internal/roots`
+for trust anchors and `internal/dockerapi` for host authority. Review
+`internal/registry` and `internal/credentials` together for untrusted
+network inputs and credential routing. Finish with `internal/recreate`
+and `internal/updater` for the replacement payload and recovery sequence.
+The daemon, toolchain, public PKI and publishers of the selected tags are
+trusted. Image labels cannot select another container or registry.

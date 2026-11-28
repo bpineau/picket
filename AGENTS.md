@@ -52,3 +52,4 @@ go test -race -timeout 120s ./...
 - `internal/roots` embeds the public CA bundle and records its checksum.
 - `internal/registry` parses image references, challenges, tokens and digests.
 - `internal/credentials` reads credentials and enforces realm host pairs.
+- `internal/updater` owns the cycle, rollback and self-update handover.

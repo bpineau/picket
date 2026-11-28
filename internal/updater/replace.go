@@ -1,0 +1,227 @@
+package updater
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net/http"
+	"time"
+
+	"github.com/bpineau/picket/internal/dockerapi"
+	"github.com/bpineau/picket/internal/recreate"
+	"github.com/bpineau/picket/internal/registry"
+)
+
+func (u *Updater) replace(ctx context.Context, name string, old recreate.Container, fresh recreate.Image, body []byte, from, to string) (string, bool, error) {
+	image := old.Config.Image
+	started := time.Now()
+	self := old.ID == u.SelfID
+	renamed := false
+	var next string
+	step := "stop"
+	progress := func(s string) { step = s; u.log.Info("recreate", "container", name, "step", s) }
+	// Recheck after a potentially long pull. Use the full ID for every mutation.
+	now, err := u.docker.Inspect(ctx, old.ID)
+	if err != nil {
+		return image, false, err
+	}
+	if now.Name != "/"+name || !now.State.Running {
+		return image, false, errors.New("container changed during pull")
+	}
+	if !self {
+		progress("stop")
+		if err = u.docker.Stop(ctx, old.ID); err != nil {
+			return image, false, err
+		}
+	}
+	progress("rename")
+	err = u.docker.Rename(ctx, old.ID, name+"-picket-old")
+	if err == nil {
+		renamed = true
+		progress("create")
+		next, err = u.docker.Create(ctx, name, body)
+	}
+	if err == nil {
+		// A concurrent retag must not silently deploy a different local image.
+		var created recreate.Container
+		created, err = u.docker.Inspect(ctx, next)
+		if err == nil && (created.Image != fresh.ID || created.Name != "/"+name) {
+			err = errors.New("created container does not match the requested image and name")
+		}
+	}
+	if err == nil {
+		progress("start")
+		err = u.docker.Start(ctx, next)
+	}
+	if err == nil {
+		progress("verify")
+		if self {
+			err = u.awaitTakeover(ctx, next)
+		} else {
+			err = u.prove(ctx, next)
+		}
+	}
+	if err != nil {
+		cause := fmt.Errorf("%s: %w", step, err)
+		// Only remove an ID returned by our create. A name may belong to someone else.
+		if next != "" {
+			if e := u.docker.Remove(ctx, next, true); e != nil && !errors.Is(e, dockerapi.Status(404)) {
+				cause = fmt.Errorf("%w; remove failed replacement: %v", cause, e)
+			}
+		}
+		if renamed {
+			if e := u.docker.Rename(ctx, old.ID, name); e != nil {
+				cause = fmt.Errorf("%w; restore name: %v", cause, e)
+			}
+		}
+		if !self {
+			if e := u.docker.Start(ctx, old.ID); e != nil {
+				cause = fmt.Errorf("%w; restart old container: %v", cause, e)
+			}
+		}
+		u.blocked[name] = block{to, time.Now(), cause}
+		u.log.Error("rolled back", "container", name, "image", image, "to", to, "step", step, "error", cause)
+		return image, false, cause
+	}
+	u.updated(name, image, from, to, fresh, started)
+	p := cleanup{old.ID, old.Image, next}
+	if err = u.clean(ctx, name, &p); err != nil {
+		u.pending[name] = p
+	}
+	return image, true, err
+}
+
+func (u *Updater) updated(name, image, from, to string, fresh recreate.Image, started time.Time) {
+	u.log.Info("updated", "container", name, "image", image, "from", from, "to", to, "revision", fresh.Config.Labels["org.opencontainers.image.revision"], "duration", time.Since(started))
+}
+
+func (u *Updater) clean(ctx context.Context, name string, p *cleanup) error {
+	if p.old != "" {
+		current, err := u.docker.Inspect(ctx, name)
+		if err != nil {
+			return err
+		}
+		if current.ID != p.newID || !current.State.Running {
+			return errors.New("replacement changed before cleanup")
+		}
+		if err = u.docker.Remove(ctx, p.old, false); err != nil && !errors.Is(err, dockerapi.Status(404)) {
+			return err
+		}
+		p.old = ""
+	}
+	err := u.docker.RemoveImage(ctx, p.oldImage)
+	if errors.Is(err, dockerapi.Status(http.StatusConflict)) {
+		u.log.Warn("error", "container", name, "image", p.oldImage, "error", "old image still in use")
+		return nil
+	}
+	if errors.Is(err, dockerapi.Status(404)) {
+		return nil
+	}
+	return err
+}
+
+func (u *Updater) prove(ctx context.Context, id string) error {
+	start := time.Now()
+	c, err := u.docker.Inspect(ctx, id)
+	if err != nil {
+		return err
+	}
+	h := c.Config.Healthcheck
+	health := h != nil && len(h.Test) > 0 && h.Test[0] != "NONE"
+	wait := u.Settle
+	if health {
+		wait = u.HealthTimeout
+	}
+	deadline := start.Add(wait)
+	for {
+		if !c.State.Running || c.RestartCount != 0 {
+			return errors.New("replacement exited or restarted")
+		}
+		if health && c.State.Health != nil {
+			switch c.State.Health.Status {
+			case "healthy":
+				return nil
+			case "unhealthy":
+				return errors.New("replacement is unhealthy")
+			}
+		}
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			if health {
+				return errors.New("health deadline exceeded")
+			}
+			return nil
+		}
+		time.Sleep(min(time.Second, remaining))
+		inspectCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		c, err = u.docker.Inspect(inspectCtx, id)
+		cancel()
+		if err != nil {
+			return err
+		}
+	}
+}
+
+// The successor performs the irreversible delete after proving its own state.
+// A live successor might be about to do that, so a timeout alone cannot give
+// the predecessor permission to delete it.
+func (u *Updater) awaitTakeover(ctx context.Context, id string) error {
+	for {
+		time.Sleep(u.Settle)
+		c, err := u.docker.Inspect(ctx, id)
+		if err == nil && (!c.State.Running || c.RestartCount != 0) {
+			return errors.New("successor exited or restarted")
+		}
+		if err == nil && c.State.Health != nil && c.State.Health.Status == "unhealthy" {
+			return errors.New("successor is unhealthy")
+		}
+		if errors.Is(err, dockerapi.Status(404)) {
+			return errors.New("successor disappeared")
+		}
+		if err == nil {
+			err = errors.New("awaiting successor handover")
+		}
+		u.log.Warn("error", "container", c.Name, "image", c.Image, "error", err)
+	}
+}
+
+func (u *Updater) takeover(ctx context.Context, name string, self recreate.Container, id string) error {
+	old, err := u.docker.Inspect(ctx, id)
+	if err != nil {
+		return err
+	}
+	if id == self.ID || old.Name != "/"+name+"-picket-old" || !old.State.Running || old.Config.Image != self.Config.Image {
+		return errors.New("ambiguous self-update recovery container")
+	}
+	started := time.Now()
+	ref, err := registry.Parse(self.Config.Image)
+	if err != nil {
+		return err
+	}
+	prev, err := u.docker.Image(ctx, old.Image)
+	if err != nil {
+		return err
+	}
+	fresh, err := u.docker.Image(ctx, self.Image)
+	if err != nil {
+		return err
+	}
+	to := ref.LocalDigest(fresh.RepoDigests)
+	if to == "" {
+		return errors.New("no successor digest")
+	}
+	if err = u.prove(ctx, self.ID); err != nil {
+		return err
+	}
+	u.log.Info("leftover", "container", name+"-picket-old", "action", "remove predecessor")
+	if err = u.docker.Remove(ctx, id, true); err != nil {
+		return err
+	}
+	u.updated(name, self.Config.Image, ref.LocalDigest(prev.RepoDigests), to, fresh, started)
+	p := cleanup{oldImage: old.Image, newID: self.ID}
+	if err = u.clean(ctx, name, &p); err != nil {
+		u.pending[name] = p
+		return err
+	}
+	return nil
+}

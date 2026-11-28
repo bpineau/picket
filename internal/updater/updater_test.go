@@ -1,0 +1,327 @@
+package updater
+
+import (
+	"bytes"
+	"context"
+	"crypto/x509"
+	"encoding/json"
+	"fmt"
+	"log/slog"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"syscall"
+	"testing"
+	"time"
+
+	"github.com/bpineau/picket/internal/dockerapi"
+	"github.com/bpineau/picket/internal/registry"
+)
+
+var oldID = strings.Repeat("a", 64)
+var newID = strings.Repeat("b", 64)
+var oldImage = "sha256:" + strings.Repeat("c", 64)
+var newImage = "sha256:" + strings.Repeat("d", 64)
+var prevDigest = "sha256:" + strings.Repeat("e", 64)
+var nextDigest = "sha256:" + strings.Repeat("f", 64)
+
+type call struct {
+	request, body string
+	status        int
+}
+
+func get(path, body string) call { return call{"GET " + path, body, 200} }
+func post(path string) call      { return call{"POST " + path, "", 204} }
+func remove(id string, force bool) call {
+	return call{fmt.Sprintf("DELETE /containers/%s?force=%t&v=false", id, force), "", 204}
+}
+
+type fixture struct {
+	u      *Updater
+	logs   bytes.Buffer
+	ref    string
+	calls  []call
+	cursor int
+}
+
+func setup(t *testing.T) *fixture {
+	t.Helper()
+	f := new(fixture)
+	reg := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v2/web/manifests/latest" {
+			t.Error(r.URL.Path)
+		}
+		w.Header().Set("Docker-Content-Digest", nextDigest)
+	}))
+	t.Cleanup(reg.Close)
+	f.ref = strings.TrimPrefix(reg.URL, "https://") + "/web"
+	pool := x509.NewCertPool()
+	pool.AddCert(reg.Certificate())
+	dir, err := os.MkdirTemp("/tmp", "pk")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(dir) })
+	path := filepath.Join(dir, "s")
+	s := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		full := strings.TrimPrefix(r.URL.Path, "/v1.44")
+		if full != "/_ping" && full != "/version" && full == r.URL.Path {
+			t.Error("missing API version", full)
+		}
+		if full == "/containers/json" {
+			if r.URL.Query().Get("all") != "1" || !strings.Contains(r.URL.Query().Get("filters"), "^/web-picket-old$") {
+				t.Error("bad leftover filter")
+			}
+		} else if r.URL.RawQuery != "" {
+			full += "?" + r.URL.RawQuery
+		}
+		actual := r.Method + " " + full
+		if f.cursor >= len(f.calls) {
+			t.Errorf("unexpected %s", actual)
+			w.WriteHeader(500)
+			return
+		}
+		c := f.calls[f.cursor]
+		f.cursor++
+		if c.request != actual {
+			t.Errorf("call %d: got %s want %s", f.cursor, actual, c.request)
+			w.WriteHeader(500)
+			return
+		}
+		w.WriteHeader(c.status)
+		fmt.Fprint(w, c.body)
+	}))
+	s.Listener.Close()
+	s.Listener, err = net.Listen("unix", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.Start()
+	t.Cleanup(func() {
+		s.Close()
+		if f.cursor != len(f.calls) {
+			t.Errorf("consumed %d of %d calls", f.cursor, len(f.calls))
+		}
+	})
+	f.u = New(Options{Names: []string{"web"}, Interval: time.Hour, HealthTimeout: time.Millisecond, Settle: time.Nanosecond, Once: true}, dockerapi.New(path), registry.New(pool, nil), slog.New(slog.NewTextHandler(&f.logs, nil)))
+	return f
+}
+
+func (f *fixture) container(id, name string, running bool, health string) string {
+	image := oldImage
+	if id == newID {
+		image = newImage
+	}
+	config := map[string]any{"Image": f.ref}
+	state := map[string]any{"Running": running}
+	if health != "" {
+		config["Healthcheck"] = map[string]any{"Test": []string{"CMD", "check"}}
+		state["Health"] = map[string]string{"Status": health}
+	}
+	b, _ := json.Marshal(map[string]any{"Id": id, "Name": "/" + name, "Image": image, "State": state, "Config": config, "HostConfig": map[string]any{}})
+	return string(b)
+}
+
+func (f *fixture) image(id, d string) string {
+	return fmt.Sprintf(`{"Id":%q,"RepoDigests":[%q],"Config":{"Labels":{"org.opencontainers.image.revision":"sample"}}}`, id, f.ref+"@"+d)
+}
+func (f *fixture) initial() []call {
+	return []call{
+		get("/containers/json", "[]"), get("/containers/web/json", f.container(oldID, "web", true, "")),
+		get("/images/"+oldImage+"/json", f.image(oldImage, prevDigest)),
+	}
+}
+func (f *fixture) pull() []call {
+	return []call{
+		{"POST /images/create?fromImage=" + strings.ReplaceAll(strings.ReplaceAll(f.ref, ":", "%3A"), "/", "%2F") + "&tag=latest", `{"status":"done"}`, 200},
+		get("/images/"+f.ref+"/json", f.image(newImage, nextDigest)), get("/containers/"+oldID+"/json", f.container(oldID, "web", true, "")),
+	}
+}
+
+func TestTransactions(t *testing.T) {
+	for _, failure := range []string{"", "pull", "stop", "rename", "create", "start", "health", "restore name", "restart old", "self start", "self exits", "wrong image", "dry run"} {
+		t.Run(failure, func(t *testing.T) {
+			f := setup(t)
+			self := strings.HasPrefix(failure, "self")
+			if self {
+				f.u.SelfID = oldID
+			}
+			script := f.initial()
+			rollback := func(created, renamed bool) {
+				if created {
+					script = append(script, remove(newID, true))
+				}
+				if renamed {
+					c := post("/containers/" + oldID + "/rename?name=web")
+					if failure == "restore name" {
+						c.status = 500
+					}
+					script = append(script, c)
+				}
+				if !self {
+					c := post("/containers/" + oldID + "/start")
+					if failure == "restart old" {
+						c.status = 500
+					}
+					script = append(script, c)
+				}
+			}
+			build := func() {
+				if failure == "dry run" {
+					f.u.DryRun = true
+					return
+				}
+				pull := f.pull()
+				if failure == "pull" {
+					pull[0].body = `{"error":"private detail"}`
+					script = append(script, pull[0])
+					return
+				}
+				script = append(script, pull...)
+				if !self {
+					c := post("/containers/" + oldID + "/stop")
+					if failure == "stop" {
+						c.status = 500
+						script = append(script, c)
+						return
+					}
+					script = append(script, c)
+				}
+				c := post("/containers/" + oldID + "/rename?name=web-picket-old")
+				if failure == "rename" {
+					c.status = 500
+					script = append(script, c)
+					rollback(false, false)
+					return
+				}
+				script = append(script, c)
+				create := call{"POST /containers/create?name=web", fmt.Sprintf(`{"Id":%q}`, newID), 201}
+				if failure == "create" || failure == "restore name" || failure == "restart old" {
+					create.status = 500
+					script = append(script, create)
+					rollback(false, true)
+					return
+				}
+				script = append(script, create)
+				c = get("/containers/"+newID+"/json", f.container(newID, "web", false, ""))
+				if failure == "wrong image" {
+					c.body = strings.ReplaceAll(c.body, newImage, oldImage)
+					script = append(script, c)
+					rollback(true, true)
+					return
+				}
+				script = append(script, c)
+				c = post("/containers/" + newID + "/start")
+				if failure == "start" || failure == "self start" {
+					c.status = 500
+					script = append(script, c)
+					rollback(true, true)
+					return
+				}
+				script = append(script, c)
+				if failure == "self exits" {
+					script = append(script, get("/containers/"+newID+"/json", f.container(newID, "web", false, "")))
+					rollback(true, true)
+					return
+				}
+				if failure == "health" {
+					f.u.HealthTimeout = time.Nanosecond
+					script = append(script, get("/containers/"+newID+"/json", f.container(newID, "web", true, "starting")))
+					rollback(true, true)
+					return
+				}
+				script = append(script, get("/containers/"+newID+"/json", f.container(newID, "web", true, "healthy")), get("/containers/web/json", f.container(newID, "web", true, "healthy")), remove(oldID, false), call{"DELETE /images/" + oldImage, "", 409})
+			}
+			build()
+			f.calls = script
+			_, changed, err := f.u.check(t.Context(), "web")
+			wantErr := failure != "" && failure != "dry run"
+			if wantErr != (err != nil) || changed != (failure == "") {
+				t.Fatal(changed, err)
+			}
+			if strings.Contains(f.logs.String(), "private detail") {
+				t.Fatal("disclosed daemon error")
+			}
+			if _, ok := f.u.blocked["web"]; ok {
+				f.calls = append(f.calls, f.initial()...)
+				_, _, err = f.u.check(t.Context(), "web")
+				if err == nil || !strings.Contains(f.logs.String(), "msg=blocked") {
+					t.Fatal(err)
+				}
+			}
+		})
+	}
+}
+
+func TestSuccessor(t *testing.T) {
+	f := setup(t)
+	f.u.SelfID = newID
+	self := f.container(newID, "web", true, "healthy")
+	f.calls = []call{get("/_ping", "OK"), get("/version", `{"ApiVersion":"1.52","MinAPIVersion":"1.44"}`),
+		get("/containers/web/json", self), get("/containers/"+newID+"/json", self),
+		get("/containers/json", fmt.Sprintf(`[{"Id":%q,"Names":["/web-picket-old"]}]`, oldID)),
+		get("/containers/"+oldID+"/json", f.container(oldID, "web-picket-old", true, "")),
+		get("/images/"+oldImage+"/json", f.image(oldImage, prevDigest)), get("/images/"+newImage+"/json", f.image(newImage, nextDigest)),
+		get("/containers/"+newID+"/json", self), remove(oldID, true), {"DELETE /images/" + oldImage, "", 200}}
+	if err := f.u.prepare(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(f.logs.String(), "msg=updated") {
+		t.Fatal(f.logs.String())
+	}
+}
+
+func TestCycleSignalsAndRecovery(t *testing.T) {
+	f := setup(t)
+	f.u.ready = true
+	f.u.Once = false
+	f.u.DryRun = true
+	f.u.Interval = time.Millisecond
+	f.u.blocked["web"] = block{nextDigest, time.Now(), fmt.Errorf("failure")}
+	f.calls = append(f.initial(), f.initial()...)
+	hup := make(chan os.Signal, 1)
+	hup <- syscall.SIGHUP
+	// Deliver TERM on the second summary, after the HUP retry cleared the error.
+	term := make(chan os.Signal, 1)
+	f.u.log = slog.New(slog.NewTextHandler(onWrite(func(b []byte) (int, error) {
+		f.logs.Write(b)
+		if strings.Contains(string(b), "msg=cycle") && strings.Count(f.logs.String(), "msg=cycle") == 2 {
+			term <- syscall.SIGTERM
+		}
+		return len(b), nil
+	}), nil))
+	if rc := f.u.Run(term, hup); rc != 0 {
+		t.Fatal(rc)
+	}
+	for _, want := range []string{"msg=blocked", `msg="error cleared"`, "checked=1 updated=0 failed=1", "checked=1 updated=0 failed=0"} {
+		if !strings.Contains(f.logs.String(), want) {
+			t.Error(want, f.logs.String())
+		}
+	}
+}
+
+type onWrite func([]byte) (int, error)
+
+func (w onWrite) Write(b []byte) (int, error) { return w(b) }
+
+func TestMountInfo(t *testing.T) {
+	id, err := SelfID(strings.NewReader("31 25 8:1 /docker/100.100/containers/" + oldID + "/hostname /etc/hostname rw - ext4 /dev/root rw"))
+	if err != nil || id != oldID {
+		t.Fatal(id, err)
+	}
+}
+
+func TestPassiveLeftover(t *testing.T) {
+	f := setup(t)
+	f.calls = []call{get("/containers/json", fmt.Sprintf(`[{"Id":%q,"Names":["/web-picket-old"]}]`, oldID))}
+	if _, _, err := f.u.check(context.Background(), "web"); err == nil {
+		t.Fatal("expected manual recovery")
+	}
+	if !slices.Contains(strings.Fields(f.logs.String()), "msg=leftover") {
+		t.Error(f.logs.String())
+	}
+}
