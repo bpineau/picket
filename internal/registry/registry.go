@@ -11,6 +11,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"regexp"
 	"strings"
 	"time"
 
@@ -18,6 +19,9 @@ import (
 )
 
 const manifests = "application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.docker.distribution.manifest.v2+json, application/vnd.oci.image.manifest.v1+json"
+
+// Bearer credentials use the b64token alphabet from RFC 6750.
+var bearerToken = regexp.MustCompile(`^[A-Za-z0-9._~+/-]+=*$`)
 
 // Client makes bounded registry requests and never follows redirects.
 type Client struct {
@@ -119,7 +123,7 @@ func (c *Client) token(ctx context.Context, r Reference, auth string, login cred
 	if t.Token == "" {
 		t.Token = t.Access
 	}
-	if t.Token == "" || strings.ContainsAny(t.Token, " \r\n\t") {
+	if !bearerToken.MatchString(t.Token) {
 		return "", errors.New("invalid registry token")
 	}
 	return t.Token, nil

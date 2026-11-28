@@ -222,3 +222,10 @@ and the calls runc needs between installing seccomp and executing picket.
 It restricts socket families, file open flags and clone flags. A separate
 clone3 rule returns ENOSYS for runtime fallback. The read-only filesystem,
 socket permissions and the published syscall list are complementary controls.
+
+If stopping or renaming returns an ambiguous error, picket inspects the old
+ID before attempting recovery. If Docker refuses to remove a failed
+replacement, picket retains the old container for manual recovery, so two
+processes cannot write its volumes together. A predecessor restarted under
+its recovery name also waits for manual recovery. On explicit TERM during
+handover, a predecessor may retire once it verifies the successor itself.

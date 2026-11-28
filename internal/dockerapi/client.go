@@ -29,7 +29,7 @@ const maxPull = 256 << 20
 var object = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_.-]*$`)
 var id = regexp.MustCompile(`^[0-9a-f]{64}$`)
 var imageID = regexp.MustCompile(`^sha256:[0-9a-f]{64}$`)
-var imagePart = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_.:@-]*$`)
+var imagePart = regexp.MustCompile(`^(?:[a-zA-Z0-9][a-zA-Z0-9_.:@-]*|\[[a-fA-F0-9:]+\](?::[0-9]+)?)$`)
 
 // Status is an unsuccessful HTTP response. Its body may contain secrets.
 type Status int
@@ -110,7 +110,7 @@ func (c *Client) request(ctx context.Context, method, path string, q url.Values,
 	}
 	if r.StatusCode < 200 || r.StatusCode >= 300 {
 		r.Body.Close()
-		return nil, Status(r.StatusCode)
+		return nil, fmt.Errorf("%s %s: %w", method, path, Status(r.StatusCode))
 	}
 	return r.Body, nil
 }

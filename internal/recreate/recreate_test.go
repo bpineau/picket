@@ -48,3 +48,34 @@ func TestDerive(t *testing.T) {
 		})
 	}
 }
+
+func TestAnonymousMountOptionsAndAutoRemoval(t *testing.T) {
+	var c Container
+	var i Image
+	if err := json.Unmarshal([]byte(`{"Config":{"Image":"web"},"HostConfig":{"Mounts":[{"Type":"volume","Target":"/data","VolumeOptions":{"NoCopy":true}}]},"Mounts":[{"Type":"volume","Destination":"/data","Name":"existing","RW":true}]}`), &c); err != nil {
+		t.Fatal(err)
+	}
+	i.Config = &Config{}
+	b, err := Derive(c, i)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out struct {
+		HostConfig struct {
+			Mounts []struct {
+				Source        string
+				VolumeOptions struct{ NoCopy bool }
+			}
+		}
+	}
+	if err = json.Unmarshal(b, &out); err != nil {
+		t.Fatal(err)
+	}
+	if len(out.HostConfig.Mounts) != 1 || out.HostConfig.Mounts[0].Source != "existing" || !out.HostConfig.Mounts[0].VolumeOptions.NoCopy {
+		t.Fatal("lost mount options")
+	}
+	c.HostConfig["AutoRemove"] = json.RawMessage("true")
+	if _, err = Derive(c, i); err == nil {
+		t.Fatal("cannot roll back auto-removal")
+	}
+}

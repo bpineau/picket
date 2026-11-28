@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/bpineau/picket/internal/dockerapi"
+	"github.com/bpineau/picket/internal/recreate"
 	"github.com/bpineau/picket/internal/registry"
 )
 
@@ -143,7 +144,7 @@ func (f *fixture) pull() []call {
 }
 
 func TestTransactions(t *testing.T) {
-	for _, failure := range []string{"", "pull", "stop", "rename", "create", "start", "health", "restore name", "restart old", "self start", "self exits", "wrong image", "dry run"} {
+	for _, failure := range []string{"", "pull", "stop", "lost stop reply", "rename", "lost rename reply", "create", "start", "health", "restore name", "restart old", "remove replacement", "self start", "self exits", "wrong image", "dry run"} {
 		t.Run(failure, func(t *testing.T) {
 			f := setup(t)
 			self := strings.HasPrefix(failure, "self")
@@ -153,7 +154,13 @@ func TestTransactions(t *testing.T) {
 			script := f.initial()
 			rollback := func(created, renamed bool) {
 				if created {
-					script = append(script, remove(newID, true))
+					c := remove(newID, true)
+					if failure == "remove replacement" {
+						c.status = 500
+						script = append(script, c)
+						return
+					}
+					script = append(script, c)
 				}
 				if renamed {
 					c := post("/containers/" + oldID + "/rename?name=web")
@@ -184,18 +191,25 @@ func TestTransactions(t *testing.T) {
 				script = append(script, pull...)
 				if !self {
 					c := post("/containers/" + oldID + "/stop")
-					if failure == "stop" {
+					if failure == "stop" || failure == "lost stop reply" {
 						c.status = 500
-						script = append(script, c)
+						script = append(script, c, get("/containers/"+oldID+"/json", f.container(oldID, "web", failure == "stop", "")))
+						if failure == "lost stop reply" {
+							script = append(script, post("/containers/"+oldID+"/start"))
+						}
 						return
 					}
 					script = append(script, c)
 				}
 				c := post("/containers/" + oldID + "/rename?name=web-picket-old")
-				if failure == "rename" {
+				if failure == "rename" || failure == "lost rename reply" {
 					c.status = 500
-					script = append(script, c)
-					rollback(false, false)
+					name := "web"
+					if failure == "lost rename reply" {
+						name += "-picket-old"
+					}
+					script = append(script, c, get("/containers/"+oldID+"/json", f.container(oldID, name, false, "")))
+					rollback(false, failure == "lost rename reply")
 					return
 				}
 				script = append(script, c)
@@ -208,6 +222,9 @@ func TestTransactions(t *testing.T) {
 				}
 				script = append(script, create)
 				c = get("/containers/"+newID+"/json", f.container(newID, "web", false, ""))
+				if failure == "health" {
+					c.body = f.container(newID, "web", false, "starting")
+				}
 				if failure == "wrong image" {
 					c.body = strings.ReplaceAll(c.body, newImage, oldImage)
 					script = append(script, c)
@@ -216,7 +233,7 @@ func TestTransactions(t *testing.T) {
 				}
 				script = append(script, c)
 				c = post("/containers/" + newID + "/start")
-				if failure == "start" || failure == "self start" {
+				if failure == "start" || failure == "self start" || failure == "remove replacement" {
 					c.status = 500
 					script = append(script, c)
 					rollback(true, true)
@@ -229,7 +246,7 @@ func TestTransactions(t *testing.T) {
 					return
 				}
 				if failure == "health" {
-					f.u.HealthTimeout = time.Nanosecond
+					f.u.HealthTimeout = 40 * time.Millisecond
 					script = append(script, get("/containers/"+newID+"/json", f.container(newID, "web", true, "starting")))
 					rollback(true, true)
 					return
@@ -323,5 +340,61 @@ func TestPassiveLeftover(t *testing.T) {
 	}
 	if !slices.Contains(strings.Fields(f.logs.String()), "msg=leftover") {
 		t.Error(f.logs.String())
+	}
+}
+
+func TestSelection(t *testing.T) {
+	for _, kind := range []string{"pinned", "stopped", "unchanged", "missing", "incompatible daemon"} {
+		t.Run(kind, func(t *testing.T) {
+			f := setup(t)
+			f.u.ready = kind != "incompatible daemon"
+			c := f.container(oldID, "web", kind != "stopped", "")
+			var code int
+			switch kind {
+			case "pinned":
+				c = strings.Replace(c, f.ref, f.ref+"@"+prevDigest, 1)
+				for range 2 {
+					f.calls = append(f.calls, get("/containers/json", "[]"), get("/containers/web/json", c))
+				}
+			case "stopped":
+				f.calls = []call{get("/containers/json", "[]"), get("/containers/web/json", c)}
+			case "unchanged":
+				f.calls = f.initial()
+				f.calls[2].body = f.image(oldImage, nextDigest)
+			case "missing":
+				f.calls = []call{get("/containers/json", "[]"), {"GET /containers/web/json", "", 404}}
+				code = 1
+			case "incompatible daemon":
+				f.u.SelfID = oldID
+				f.calls = []call{get("/_ping", "OK"), get("/version", `{"ApiVersion":"1.43","MinAPIVersion":"1.24"}`)}
+				code = 1
+			}
+			if got := f.u.Run(nil, nil); got != code {
+				t.Fatal(got, f.logs.String())
+			}
+			if kind == "pinned" {
+				f.u.Run(nil, nil)
+				if strings.Count(f.logs.String(), "msg=pinned") != 1 {
+					t.Fatal(f.logs.String())
+				}
+			}
+			if !strings.Contains(f.logs.String(), "msg=cycle") {
+				t.Fatal(f.logs.String())
+			}
+		})
+	}
+}
+
+func TestTermDuringHandover(t *testing.T) {
+	f := setup(t)
+	term := make(chan os.Signal, 1)
+	term <- syscall.SIGTERM
+	f.u.term = term
+	f.u.Settle = time.Hour
+	f.u.HealthTimeout = time.Second
+	f.calls = []call{get("/containers/"+newID+"/json", f.container(newID, "web", true, "healthy"))}
+	config := &recreate.Config{Healthcheck: &recreate.Healthcheck{Test: []string{"CMD", "check"}}}
+	if err := f.u.awaitTakeover(t.Context(), "web", f.ref, newID, config); err != nil || !f.u.stopping {
+		t.Fatal(err)
 	}
 }

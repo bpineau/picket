@@ -85,3 +85,56 @@ func TestChallengeRefusals(t *testing.T) {
 		}
 	}
 }
+
+func TestRejectMalformedRegistryResponses(t *testing.T) {
+	for _, kind := range []string{"missing digest", "duplicate digest", "bad digest", "redirect", "oversized token", "trailing token JSON", "redirected token", "bad token alphabet"} {
+		t.Run(kind, func(t *testing.T) {
+			var origin string
+			s := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/unexpected" {
+					t.Error("followed redirect")
+					return
+				}
+				if r.URL.Path == "/token" {
+					switch kind {
+					case "oversized token":
+						fmt.Fprint(w, strings.Repeat(" ", 64<<10), `{"token":"ok"}`)
+					case "trailing token JSON":
+						fmt.Fprint(w, `{"token":"ok"}{}`)
+					case "redirected token":
+						http.Redirect(w, r, "/unexpected", 307)
+					case "bad token alphabet":
+						fmt.Fprint(w, `{"token":"user:secret"}`)
+					}
+					return
+				}
+				if r.Header.Get("Authorization") != "" {
+					t.Error("accepted invalid token")
+					return
+				}
+				d := "sha256:" + strings.Repeat("a", 64)
+				switch kind {
+				case "missing digest":
+				case "duplicate digest":
+					w.Header().Add("Docker-Content-Digest", d)
+					w.Header().Add("Docker-Content-Digest", d)
+				case "bad digest":
+					w.Header().Set("Docker-Content-Digest", strings.ToUpper(d))
+				case "redirect":
+					http.Redirect(w, r, "/unexpected", 307)
+				default:
+					w.Header().Set("WWW-Authenticate", fmt.Sprintf(`Bearer realm="%s/token"`, origin))
+					w.WriteHeader(401)
+				}
+			}))
+			defer s.Close()
+			origin = s.URL
+			pool := x509.NewCertPool()
+			pool.AddCert(s.Certificate())
+			ref, _ := Parse(strings.TrimPrefix(origin, "https://") + "/web")
+			if _, err := New(pool, nil).Resolve(t.Context(), ref, credentials.Login{}); err == nil {
+				t.Fatal("expected rejection")
+			}
+		})
+	}
+}

@@ -19,3 +19,10 @@ func TestOptions(t *testing.T) {
 		}
 	}
 }
+
+func TestFlagOverridesInvalidEnvironmentDefault(t *testing.T) {
+	get := func(k string) (string, bool) { return "invalid", k == "PICKET_INTERVAL" }
+	if _, err := parse([]string{"--containers", "web", "--interval", "5m"}, get, io.Discard); err != nil {
+		t.Fatal(err)
+	}
+}

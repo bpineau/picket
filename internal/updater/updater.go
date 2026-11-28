@@ -41,6 +41,8 @@ type Updater struct {
 	registry       *registry.Client
 	log            *slog.Logger
 	ready          bool
+	term           <-chan os.Signal
+	stopping       bool
 	failed, pinned map[string]bool
 	blocked        map[string]block
 	pending        map[string]cleanup
@@ -84,6 +86,7 @@ func (u *Updater) report(name, image string, err error) {
 // Run starts immediately. Termination is observed between transactions;
 // a HUP received during one schedules an immediate cycle and unblocks digests.
 func (u *Updater) Run(term, hup <-chan os.Signal) int {
+	u.term = term
 	for {
 		n, updates, failures := 0, 0, 0
 		ctx := context.Background()
@@ -100,15 +103,15 @@ func (u *Updater) Run(term, hup <-chan os.Signal) int {
 				u.ready = true
 			}
 		}
-		stopping := false
+
 		if u.ready {
 			for _, name := range u.Names {
 				select {
 				case <-term:
-					stopping = true
+					u.stopping = true
 				default:
 				}
-				if stopping {
+				if u.stopping {
 					break
 				}
 				image, changed, err := u.check(ctx, name)
@@ -123,7 +126,7 @@ func (u *Updater) Run(term, hup <-chan os.Signal) int {
 			}
 		}
 		u.summary(n, updates, failures)
-		if stopping {
+		if u.stopping {
 			return 0
 		}
 		if u.Once {
@@ -173,7 +176,7 @@ func (u *Updater) prepare(ctx context.Context) error {
 		if err != nil || r.Digest != "" {
 			continue
 		}
-		if _, err = credentials.Lookup(u.Config, r.Host); err != nil {
+		if _, err = credentials.Lookup(u.Config, r.Host); errors.Is(err, credentials.ErrHelper) {
 			return fmt.Errorf("%s: %w", name, err)
 		}
 	}
@@ -185,6 +188,10 @@ func (u *Updater) prepare(ctx context.Context) error {
 		return err
 	}
 	for _, name := range u.Names {
+		if self.Name == "/"+name+"-picket-old" {
+			u.log.Warn("leftover", "container", name+"-picket-old", "action", "inspect manually")
+			return errors.New("predecessor restarted under its recovery name")
+		}
 		if self.Name != "/"+name {
 			continue
 		}
@@ -240,6 +247,10 @@ func (u *Updater) check(ctx context.Context, name string) (string, bool, error) 
 	}
 	delete(u.pinned, name)
 	if !c.State.Running {
+		if b, ok := u.blocked[name]; ok {
+			u.logBlock(name, image, b)
+			return image, false, b.err
+		}
 		return image, false, nil
 	}
 	old, err := u.docker.Image(ctx, c.Image)
@@ -258,6 +269,7 @@ func (u *Updater) check(ctx context.Context, name string) (string, bool, error) 
 		return image, false, err
 	}
 	if registry.ContainsDigest(old.RepoDigests, remote.Digest) {
+		delete(u.blocked, name)
 		return image, false, nil
 	}
 	from := ref.LocalDigest(old.RepoDigests)
@@ -283,6 +295,7 @@ func (u *Updater) check(ctx context.Context, name string) (string, bool, error) 
 	if err = u.blockedDigest(name, image, to); err != nil {
 		return image, false, err
 	}
+	delete(u.blocked, name)
 	body, err := recreate.Derive(c, old)
 	if err != nil {
 		return image, false, err
@@ -298,6 +311,5 @@ func (u *Updater) blockedDigest(name, image, d string) error {
 		u.logBlock(name, image, b)
 		return b.err
 	}
-	delete(u.blocked, name)
 	return nil
 }

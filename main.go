@@ -5,11 +5,6 @@ import (
 	"errors"
 	"flag"
 	"fmt"
-	"github.com/bpineau/picket/internal/credentials"
-	"github.com/bpineau/picket/internal/dockerapi"
-	"github.com/bpineau/picket/internal/registry"
-	"github.com/bpineau/picket/internal/roots"
-	"github.com/bpineau/picket/internal/updater"
 	"io"
 	"log/slog"
 	"net/url"
@@ -20,6 +15,12 @@ import (
 	"strings"
 	"syscall"
 	"time"
+
+	"github.com/bpineau/picket/internal/credentials"
+	"github.com/bpineau/picket/internal/dockerapi"
+	"github.com/bpineau/picket/internal/registry"
+	"github.com/bpineau/picket/internal/roots"
+	"github.com/bpineau/picket/internal/updater"
 )
 
 var version = "dev"
@@ -46,8 +47,16 @@ func parse(args []string, getenv func(string) (string, bool), out io.Writer) (op
 	f.DurationVar(&o.settle, "settle", 10*time.Second, "observation time without a healthcheck")
 	f.BoolVar(&o.once, "once", false, "exit after one cycle")
 	f.BoolVar(&o.dry, "dry-run", false, "report available updates without making changes")
+	if err := f.Parse(args); err != nil {
+		return o, err
+	}
 	var envErr error
+	explicit := map[string]bool{}
+	f.Visit(func(v *flag.Flag) { explicit[v.Name] = true })
 	f.VisitAll(func(v *flag.Flag) {
+		if explicit[v.Name] {
+			return
+		}
 		key := "PICKET_" + strings.ToUpper(strings.ReplaceAll(v.Name, "-", "_"))
 		if s, ok := getenv(key); ok {
 			if err := f.Set(v.Name, s); err != nil {
@@ -57,9 +66,6 @@ func parse(args []string, getenv func(string) (string, bool), out io.Writer) (op
 	})
 	if envErr != nil {
 		return o, envErr
-	}
-	if err := f.Parse(args); err != nil {
-		return o, err
 	}
 	if f.NArg() != 0 {
 		return o, errors.New("unexpected positional arguments")
