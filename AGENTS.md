@@ -48,3 +48,4 @@ go test -race -timeout 120s ./...
 ## Package map
 
 - `internal/recreate` derives the create payload from daemon inspect data.
+- `internal/dockerapi` owns the Unix transport and method/path allow-list.

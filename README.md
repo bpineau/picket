@@ -38,3 +38,19 @@ or healthcheck can take effect. An explicit value identical to the old
 default is indistinguishable from an inherited value. Compose labels,
 volume data, network aliases and static IP settings follow the container.
 Docker assigns fresh endpoint IDs and dynamic addresses.
+
+## Engine socket permissions
+
+The client checks API 1.44 against the daemon's minimum and maximum.
+Only ping and version are unversioned. The complete method and path list is:
+
+| Method | Paths |
+| --- | --- |
+| GET | `/_ping`, `/version`, `/containers/json` (filtered by name) |
+| GET | `/containers/{name-or-id}/json`, `/images/{id-or-reference}/json` |
+| POST | `/images/create`, `/containers/create` |
+| POST | `/containers/{id}/stop`, `/containers/{id}/rename`, `/containers/{id}/start` |
+| DELETE | `/containers/{id}` (preserve volumes), `/images/{id}` (without force) |
+
+A socket proxy can restrict paths. Container creation alone still grants
+host-root authority. Audit the client and the update logic before deployment.
