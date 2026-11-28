@@ -52,21 +52,7 @@ jobs:
           echo "name=$image" >> "$GITHUB_OUTPUT"
           echo "digest=$digest" >> "$GITHUB_OUTPUT"
 
-      - name: Check the pushed binaries against the tested ones
-        env:
-          IMAGE: ${{ steps.image.outputs.name }}@${{ steps.image.outputs.digest }}
-        run: |
-          set -euo pipefail
-          for arch in amd64 arm64; do
-            id="$(docker create --platform "linux/$arch" "$IMAGE")"
-            docker cp "$id:/picket" "$RUNNER_TEMP/pushed-$arch"
-            docker rm "$id" > /dev/null
-            echo "$(cut -d' ' -f1 "dist/sha256-$arch.txt")  $RUNNER_TEMP/pushed-$arch" | sha256sum -c -
-          done
-
-      # Tagging copies the checked index byte for byte, so the tag names exactly
-      # the digest verified above.
-      - name: Tag the checked image
+      - name: Verify both pushed binaries and tag the checked index
         env:
           GH_TOKEN: ${{ github.token }}
           NAME: ${{ steps.image.outputs.name }}
@@ -80,6 +66,16 @@ jobs:
           curl -fsS -H "Authorization: Bearer $token" -H "Accept: $type" \
             -o "$RUNNER_TEMP/index.json" "https://ghcr.io/v2/$repo/manifests/$DIGEST"
           test "sha256:$(sha256sum < "$RUNNER_TEMP/index.json" | cut -d' ' -f1)" = "$DIGEST"
+          for arch in amd64 arm64; do
+            child="$(jq -er --arg arch "$arch" '
+              [.manifests[] | select(.platform.os == "linux" and .platform.architecture == $arch)]
+              | select(length == 1) | .[0].digest | select(test("^sha256:[0-9a-f]{64}$"))
+            ' "$RUNNER_TEMP/index.json")"
+            id="$(docker create --platform "linux/$arch" "$NAME@$child")"
+            docker cp "$id:/picket" "$RUNNER_TEMP/pushed-$arch"
+            docker rm "$id" > /dev/null
+            echo "$(cut -d' ' -f1 "dist/sha256-$arch.txt")  $RUNNER_TEMP/pushed-$arch" | sha256sum -c -
+          done
           tagged="$(curl -fsS -X PUT -H "Authorization: Bearer $token" -H "Content-Type: $type" \
             --data-binary "@$RUNNER_TEMP/index.json" -D - -o /dev/null \
             "https://ghcr.io/v2/$repo/manifests/$GITHUB_REF_NAME" |
