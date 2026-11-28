@@ -186,7 +186,15 @@ It runs formatting, vet, race tests, a dependency check and a confined
 Docker integration. It compares two independently compiled binaries and
 the binary exported from the Dockerfile. The build stage compiles offline
 using the pinned Go image. The release job publishes the multi-platform
-image to GHCR and attests its digest.
+image to GHCR and attests its digest. Its BuildKit daemon is pinned by
+image digest in the workflow. The image index carries the binary checksums
+and the seccomp profile, so they remain available for
+the lifetime of the image. To extract the profile:
+
+```sh
+docker buildx imagetools inspect --raw "ghcr.io/example/picket@${PICKET_IMAGE_DIGEST}" |
+  jq -er '.annotations["io.picket.seccomp"]' > picket-seccomp.json
+```
 
 The workflow run has binary artifacts with SHA-256 sums, idle memory and
 the seccomp file. Its job summary records the image digest. Check out the

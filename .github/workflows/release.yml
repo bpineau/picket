@@ -34,10 +34,14 @@ jobs:
           set -euo pipefail
           image="ghcr.io/${GITHUB_REPOSITORY,,}"
           echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
-          docker buildx create --driver docker-container --use
+          docker buildx create --driver docker-container --use \
+            --driver-opt image=moby/buildkit:buildx-stable-1@sha256:baf6138eb8c37644800c7c913fba051e840ebb9ba13eaf92d92ef9a1712d0b4c
           docker buildx build --platform linux/amd64,linux/arm64 \
             --build-arg VERSION="$GITHUB_REF_NAME" --build-arg REVISION="$GITHUB_SHA" \
             --build-arg SOURCE_DATE_EPOCH="$(git show -s --format=%ct HEAD)" \
+            --annotation "index:io.picket.binary.sha256.amd64=$(cut -d' ' -f1 dist/sha256-amd64.txt)" \
+            --annotation "index:io.picket.binary.sha256.arm64=$(cut -d' ' -f1 dist/sha256-arm64.txt)" \
+            --annotation "index:io.picket.seccomp=$(jq -c . picket-seccomp.json)" \
             --provenance=false --output "type=image,name=$image:$GITHUB_REF_NAME,push=true,rewrite-timestamp=true" \
             --metadata-file "$RUNNER_TEMP/image.json" .
           digest="$(jq -er '."containerimage.digest"' "$RUNNER_TEMP/image.json")"
