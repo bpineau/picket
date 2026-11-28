@@ -4,11 +4,12 @@ import (
 	"crypto/x509"
 	"encoding/base64"
 	"fmt"
-	"github.com/bpineau/picket/internal/credentials"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+
+	"github.com/bpineau/picket/internal/credentials"
 )
 
 func TestReferences(t *testing.T) {
@@ -134,6 +135,31 @@ func TestRejectMalformedRegistryResponses(t *testing.T) {
 			ref, _ := Parse(strings.TrimPrefix(origin, "https://") + "/web")
 			if _, err := New(pool, nil).Resolve(t.Context(), ref, credentials.Login{}); err == nil {
 				t.Fatal("expected rejection")
+			}
+		})
+	}
+}
+
+func TestRequestErrorsDiscardRegistryText(t *testing.T) {
+	for _, stage := range []string{"token", "manifest"} {
+		t.Run(stage, func(t *testing.T) {
+			reg := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if stage == "token" && r.Method == "HEAD" {
+					w.Header().Set("WWW-Authenticate", `Bearer realm="https://`+r.Host+`/SECRET?signature=SECRET"`)
+					w.WriteHeader(401)
+					return
+				}
+				// net/http quotes a malformed redirect target in its error.
+				w.Header().Set("Location", "https://example.com/SECRET%ZZ")
+				w.WriteHeader(302)
+			}))
+			defer reg.Close()
+			pool := x509.NewCertPool()
+			pool.AddCert(reg.Certificate())
+			ref, _ := Parse(strings.TrimPrefix(reg.URL, "https://") + "/web")
+			_, err := New(pool, nil).Resolve(t.Context(), ref, credentials.Login{})
+			if err == nil || err.Error() != stage+" request: HTTP exchange failed" {
+				t.Fatal(err)
 			}
 		})
 	}

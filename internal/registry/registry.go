@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/bpineau/picket/internal/credentials"
+	"github.com/bpineau/picket/internal/neterror"
 )
 
 // manifests is the Accept header of a manifest HEAD: indexes first, so that a
@@ -45,6 +46,8 @@ func New(roots *x509.CertPool, realms credentials.Realms) *Client {
 		TLSClientConfig:        &tls.Config{RootCAs: roots, MinVersion: tls.VersionTLS12},
 		MaxResponseHeaderBytes: 16 << 10,
 		DisableCompression:     true,
+		// net/http can log unsolicited bytes received on an idle connection.
+		DisableKeepAlives: true,
 	}
 	return &Client{
 		http: &http.Client{
@@ -129,7 +132,7 @@ func (c *Client) token(ctx context.Context, r Reference, auth string, login cred
 	}
 	resp, err := c.http.Do(req)
 	if err != nil {
-		return "", fmt.Errorf("token request: %w", err)
+		return "", fmt.Errorf("token request: %w", neterror.Cause(err))
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != 200 {
@@ -184,7 +187,7 @@ func (c *Client) Resolve(ctx context.Context, r Reference, login credentials.Log
 	for attempt := 0; attempt < 2; attempt++ {
 		resp, err := c.http.Do(req)
 		if err != nil {
-			return Manifest{}, fmt.Errorf("manifest request: %w", err)
+			return Manifest{}, fmt.Errorf("manifest request: %w", neterror.Cause(err))
 		}
 		resp.Body.Close()
 		if resp.StatusCode == 401 && attempt == 0 {

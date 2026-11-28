@@ -19,8 +19,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
-	"unicode/utf8"
 
+	"github.com/bpineau/picket/internal/neterror"
 	"github.com/bpineau/picket/internal/recreate"
 )
 
@@ -30,7 +30,6 @@ const Version = "1.44"
 const (
 	maxResponse = 8 << 20   // inspect documents and other JSON replies
 	maxPull     = 256 << 20 // the whole progress stream of one pull
-	maxMessage  = 300       // daemon error text kept in an error
 )
 
 var (
@@ -128,16 +127,15 @@ func (c *Client) request(ctx context.Context, method, path string, query url.Val
 	}
 	resp, err := c.http.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("%s %s: %w", method, path, err)
+		return nil, fmt.Errorf("%s %s: %w", method, path, neterror.Cause(err))
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		defer resp.Body.Close()
 		err := fmt.Errorf("%s %s: %w", method, path, Status(resp.StatusCode))
-		// A create refusal may quote the submitted configuration, environment
-		// included, so its text is not kept.
-		if method+" "+path != "POST /containers/create" {
-			if msg := daemonMessage(resp.Body); msg != "" {
-				err = fmt.Errorf("%w: %s", err, msg)
+		var reply struct{ Message string }
+		if json.NewDecoder(io.LimitReader(resp.Body, 64<<10)).Decode(&reply) == nil {
+			if reason := daemonReason(reply.Message); reason != "" {
+				err = fmt.Errorf("%w: %s", err, reason)
 			}
 		}
 		return nil, err
@@ -145,24 +143,13 @@ func (c *Client) request(ctx context.Context, method, path string, query url.Val
 	return resp.Body, nil
 }
 
-// daemonMessage reads the "message" field of an error reply, shortened.
-func daemonMessage(r io.Reader) string {
-	var reply struct{ Message string }
-	if json.NewDecoder(io.LimitReader(r, 64<<10)).Decode(&reply) != nil {
-		return ""
-	}
-	return shorten(reply.Message)
-}
-
-// shorten cuts s to maxMessage bytes on a rune boundary.
-func shorten(s string) string {
-	if len(s) <= maxMessage {
-		return s
-	}
-	for i := maxMessage; i > 0; i-- {
-		if utf8.RuneStart(s[i]) {
-			return s[:i] + "..."
-		}
+// Daemon errors can quote container settings or a registry's signed URL.
+// Return only a recognized reason, discarding any detail that follows it.
+func daemonReason(message string) string {
+	reason, _, _ := strings.Cut(message, ":")
+	switch reason {
+	case "manifest unknown", "unauthorized", "denied", "container is restarting":
+		return reason
 	}
 	return ""
 }
@@ -175,7 +162,7 @@ func (c *Client) call(ctx context.Context, method, path string, query url.Values
 	defer r.Close()
 	data, err := io.ReadAll(io.LimitReader(r, maxResponse+1))
 	if err != nil {
-		return fmt.Errorf("%s %s: %w", method, path, err)
+		return fmt.Errorf("%s %s: %w", method, path, neterror.Cause(err))
 	}
 	if len(data) > maxResponse {
 		return fmt.Errorf("%s %s: response too large", method, path)
@@ -303,11 +290,14 @@ func (c *Client) Pull(ctx context.Context, repo, tag, auth string) (string, erro
 			msg.Error = msg.ErrorDetail.Message
 		}
 		if msg.Error != "" || msg.ErrorDetail != nil {
-			failure = fmt.Errorf("pull: %s", shorten(msg.Error))
+			failure = errors.New("pull: daemon reported failure")
+			if reason := daemonReason(msg.Error); reason != "" {
+				failure = fmt.Errorf("pull: %s", reason)
+			}
 		}
 	}
 	if err := lines.Err(); err != nil {
-		return "", fmt.Errorf("pull: %w", err)
+		return "", fmt.Errorf("pull: %w", neterror.Cause(err))
 	}
 	if limited.N == 0 {
 		return "", errors.New("pull: oversized progress stream")

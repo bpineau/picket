@@ -78,9 +78,10 @@ The file is read again at every cycle, so it must be readable by picket's
 user (uid 65534 in the example below). Public GHCR packages normally work
 anonymously. Pulls through Docker receive only the scoped bearer token
 obtained by picket. Credentials, tokens and registry response bodies never
-appear in the log. Errors keep their cause: the network error, or the
-daemon's message, shortened, except for a refused container creation, whose
-message could quote the container's environment.
+appear in the log. Network errors identify causes such as DNS failure, timeout or
+certificate rejection. Docker errors report the HTTP status when available
+and recognized reasons such as `manifest unknown`. Raw error messages and
+token request URLs are omitted because they can contain credentials.
 
 ## Operation and recovery
 

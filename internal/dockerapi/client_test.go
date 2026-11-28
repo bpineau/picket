@@ -70,7 +70,7 @@ func daemon(t *testing.T, status int, body string) *Client {
 	return New(path)
 }
 
-func TestErrorsKeepTheDaemonMessage(t *testing.T) {
+func TestErrorsKeepRecognizedDaemonReasons(t *testing.T) {
 	id := strings.Repeat("a", 64)
 	c := daemon(t, 409, `{"message":"container is restarting"}`)
 	err := c.Stop(t.Context(), id)
@@ -97,11 +97,20 @@ func TestStartTreatsAlreadyRunningAsStarted(t *testing.T) {
 	}
 }
 
-func TestShorten(t *testing.T) {
-	long := strings.Repeat("é", maxMessage) // two bytes each
-	got := shorten(long)
-	if len(got) > maxMessage+3 || !strings.HasSuffix(got, "...") || !strings.HasPrefix(long, strings.TrimSuffix(got, "...")) {
-		t.Fatal(len(got))
+func TestPullErrorsDiscardRegistryText(t *testing.T) {
+	for _, tc := range []struct {
+		status     int
+		body, want string
+	}{
+		{403, `{"message":"denied: SECRET"}`, "denied"},
+		{502, `{"message":"download failed https://example.com/blob?sig=SECRET"}`, "HTTP 502"},
+		{200, `{"error":"manifest unknown: SECRET"}`, "manifest unknown"},
+		{200, `{"errorDetail":{"message":"https://example.com/SECRET"}}`, "daemon reported failure"},
+	} {
+		_, err := daemon(t, tc.status, tc.body).Pull(t.Context(), "example.com/web", "latest", "")
+		if err == nil || strings.Contains(err.Error(), "SECRET") || !strings.Contains(err.Error(), tc.want) {
+			t.Fatal(err)
+		}
 	}
 }
 
