@@ -50,3 +50,5 @@ go test -race -timeout 120s ./...
 - `internal/recreate` derives the create payload from daemon inspect data.
 - `internal/dockerapi` owns the Unix transport and method/path allow-list.
 - `internal/roots` embeds the public CA bundle and records its checksum.
+- `internal/registry` parses image references, challenges, tokens and digests.
+- `internal/credentials` reads credentials and enforces realm host pairs.

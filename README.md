@@ -59,3 +59,21 @@ Registry TLS uses the Mozilla CA bundle published by curl. The source date
 and verified SHA-256 are beside the embedded PEM in `internal/roots`.
 Changes to the trust store require a rebuild. Host roots and private CAs
 are outside the supported deployment model.
+
+## Registries and credentials
+
+Unqualified names use Docker Hub. The default tag is `latest`.
+A manifest HEAD must return a SHA-256 digest. On a Bearer challenge picket
+requests pull access for the selected repository. Requests use HTTPS
+with redirects disabled. Basic credentials may reach the registry's own
+token service, the Docker Hub registry's `auth.docker.io` service, or an
+exact registry=realm pair supplied by the operator. Ports are significant.
+Other token services receive an anonymous request.
+
+Mount a Docker config.json read-only for private images. Its `auths` entries
+can contain `auth` or username and password. A watched registry using
+`credsStore` or `credHelpers` requires an inline credential instead.
+For private GHCR packages, use a dedicated token with `read:packages`.
+Public GHCR packages normally work anonymously. Pulls through Docker receive
+only the scoped bearer token obtained by picket. Registry responses and
+credentials are excluded from diagnostics.
