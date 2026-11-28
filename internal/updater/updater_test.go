@@ -97,6 +97,9 @@ func setup(t *testing.T) *fixture {
 			return
 		}
 		time.Sleep(time.Duration(f.delay.Load()))
+		if c.status == 0 {
+			panic(http.ErrAbortHandler) // disconnect without a reply
+		}
 		w.WriteHeader(c.status)
 		fmt.Fprint(w, c.body)
 	}))
@@ -158,7 +161,7 @@ func TestTransactions(t *testing.T) {
 		"tag moved",
 		"pull",
 		"stop", "lost stop reply", "stopped by another client",
-		"rename", "lost rename reply", "rename unknown",
+		"rename", "lost rename reply", "rename unknown", "third name",
 		"create", "wrong image", "start", "health",
 		"restore name", "restart old", "remove replacement",
 		"self start", "self exits",
@@ -186,6 +189,8 @@ func TestTransactions(t *testing.T) {
 					c := post("/containers/" + oldID + "/rename?name=web")
 					if failure == "restore name" {
 						c.status = 500
+						script = append(script, c, get("/containers/"+oldID+"/json", f.container(oldID, "web-picket-old", false, "")))
+						return
 					}
 					script = append(script, c)
 				}
@@ -217,8 +222,7 @@ func TestTransactions(t *testing.T) {
 					c := post("/containers/" + oldID + "/stop")
 					switch failure {
 					case "stop", "lost stop reply":
-						// The state decides: still running, nothing to undo;
-						// stopped, the reply was lost and the update goes on.
+						// An unconfirmed stop can finish before or after inspect.
 						c.status = 500
 						running := failure == "stop"
 						script = append(script, c, get("/containers/"+oldID+"/json", f.container(oldID, "web", running, "")))
@@ -244,6 +248,11 @@ func TestTransactions(t *testing.T) {
 					rollback(false, failure == "lost rename reply")
 					return
 				}
+				if failure == "third name" {
+					c.status = 500
+					script = append(script, c, get("/containers/"+oldID+"/json", f.container(oldID, "other", false, "")))
+					return
+				}
 				if failure == "rename unknown" {
 					// Neither the rename nor the inspect answers: picket renames
 					// back anyway, which fails if the rename never happened.
@@ -251,7 +260,7 @@ func TestTransactions(t *testing.T) {
 					script = append(script, c, call{"GET /containers/" + oldID + "/json", "", 500})
 					back := post("/containers/" + oldID + "/rename?name=web")
 					back.status = 500
-					script = append(script, back, post("/containers/"+oldID+"/start"))
+					script = append(script, back, call{"GET /containers/" + oldID + "/json", "", 500})
 					return
 				}
 				script = append(script, c)
@@ -319,7 +328,7 @@ func TestTransactions(t *testing.T) {
 			if (failure == "stop" || failure == "stopped by another client") && blocked {
 				t.Fatal("a stop that changed nothing blocked the digest")
 			}
-			unverified := failure == "restart old" || failure == "rename unknown"
+			unverified := failure == "restart old" || failure == "rename unknown" || failure == "third name" || failure == "restore name"
 			if unverified && !strings.Contains(f.logs.String(), "restored=false") {
 				t.Fatal("unverified restoration reported as restored:", f.logs.String())
 			}
@@ -331,6 +340,43 @@ func TestTransactions(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestLostStopFollowedByLateExit(t *testing.T) {
+	f := setup(t)
+	f.u.ready = true
+	f.calls = append(f.initial(), f.pull()...)
+	f.calls = append(f.calls, call{"POST /containers/" + oldID + "/stop", "", 0},
+		get("/containers/"+oldID+"/json", f.container(oldID, "web", true, "")))
+	if code := f.u.Run(nil, nil); code != 1 {
+		t.Fatal(code)
+	}
+
+	// The tag can revert while Docker still processes the stop.
+	stillRunning := f.initial()
+	stillRunning[2].body = f.image(oldImage, nextDigest)
+	f.calls = append(f.calls, stillRunning...)
+	if code := f.u.Run(nil, nil); code != 1 {
+		t.Fatal(code)
+	}
+
+	for range 2 {
+		f.calls = append(f.calls, get("/containers/json", "[]"),
+			get("/containers/web/json", f.container(oldID, "web", false, "")))
+		if code := f.u.Run(nil, nil); code != 1 {
+			t.Fatal(code)
+		}
+	}
+	if strings.Count(f.logs.String(), "container stopped after an unconfirmed stop") != 2 {
+		t.Fatal(f.logs.String())
+	}
+
+	// A different container under the name does not inherit the uncertainty.
+	f.calls = append(f.calls, get("/containers/json", "[]"),
+		get("/containers/web/json", f.container(newID, "web", false, "")))
+	if code := f.u.Run(nil, nil); code != 0 || len(f.u.pendingStops) != 0 {
+		t.Fatal(code, f.logs.String())
 	}
 }
 

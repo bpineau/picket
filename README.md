@@ -252,13 +252,19 @@ It restricts socket families, file open flags and clone flags. A separate
 clone3 rule returns ENOSYS for runtime fallback. The read-only filesystem,
 socket permissions and the published syscall list are complementary controls.
 
-If stopping fails, picket inspects the old container: still running, nothing
-changed and the update is retried at the next cycle; stopped, the reply was
-lost and the update goes on. A container found already stopped was stopped
-by someone else, and is left stopped. If renaming returns an error, picket
-inspects the old ID to learn whether the rename happened; when it cannot
-tell, it renames back anyway, and a failure of that is reported as
-`restored=false`. If Docker refuses to remove a failed
+A stop refused as already stopped (HTTP 304) leaves the container alone.
+After a lost reply or daemon server error, picket checks the original ID.
+If that run has stopped under the watched name, the replacement continues.
+Otherwise it remembers the uncertain stop in memory and can retry while the
+container is running. If the same run is found stopped on a later cycle,
+each cycle reports an error for manual inspection. A restart of the target,
+a replacement, or an operator's SIGHUP acknowledges the uncertainty.
+
+After a rename failure, picket checks the old ID. An unexpected third name
+requires manual recovery. If inspection fails, picket tries to restore the
+original name by ID. If that rename also fails, it checks the name before
+restarting. An unconfirmed restoration is reported as `restored=false`.
+If Docker refuses to remove a failed
 replacement, picket retains the old container for manual recovery, so two
 processes cannot write its volumes together. A predecessor restarted under
 its recovery name also waits for manual recovery. On explicit TERM during

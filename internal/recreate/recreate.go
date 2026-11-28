@@ -91,8 +91,9 @@ type Container struct {
 		Networks map[string]Endpoint
 	}
 	State struct {
-		Running bool
-		Health  *struct{ Status string }
+		Running   bool
+		StartedAt string
+		Health    *struct{ Status string }
 	}
 	RestartCount int
 }

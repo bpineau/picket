@@ -37,10 +37,9 @@ func (u *Updater) replace(ctx context.Context, name string, old recreate.Contain
 	}
 
 	var newID string
-	renamed := false
 	fail := func(step string, err error) (bool, error) {
 		err = fmt.Errorf("%s: %w", step, err)
-		undo := u.restore(ctx, name, old.ID, newID, renamed, self)
+		undo := u.restore(ctx, name, old.ID, newID, step, self)
 		if undo != nil {
 			err = fmt.Errorf("%w; rollback: %w", err, undo)
 		}
@@ -52,23 +51,14 @@ func (u *Updater) replace(ctx context.Context, name string, old recreate.Contain
 
 	if !self {
 		u.step(name, "stop")
-		if err := u.stop(ctx, old.ID); err != nil {
-			if errors.Is(err, errNothingDone) {
-				return false, err // nothing to undo: retried at the next cycle
-			}
-			return fail("stop", err)
+		if err := u.stop(ctx, name, now); err != nil {
+			return false, err
 		}
 	}
 	u.step(name, "rename")
 	if err := u.docker.Rename(ctx, old.ID, name+recoverySuffix); err != nil {
-		// The reply can be lost after the rename took effect. When that cannot
-		// be checked, undo it anyway: renaming back then fails, which reports
-		// the restoration as unverified.
-		now, inspectErr := u.docker.Inspect(ctx, old.ID)
-		renamed = inspectErr != nil || now.Name == "/"+name+recoverySuffix
 		return fail("rename", err)
 	}
-	renamed = true
 
 	u.step(name, "create")
 	if newID, err = u.docker.Create(ctx, name, body); err != nil {
@@ -115,32 +105,31 @@ func (u *Updater) step(name, step string) {
 	u.log.Info("recreate", "container", name, "step", step)
 }
 
-// errNothingDone reports a failed stop that changed nothing to undo.
-var errNothingDone = errors.New("nothing changed")
-
-// stop stops the old container. A failed stop is checked against the
-// container's state: still running means nothing happened, and the update is
-// retried at the next cycle; stopped means the reply was lost after the stop
-// took effect, and the replacement goes on. A container that was already
-// stopped (304) was stopped by someone else since the check: picket leaves it
-// stopped rather than start it again.
-func (u *Updater) stop(ctx context.Context, id string) error {
-	err := u.docker.Stop(ctx, id)
+// stop accounts for an uncertain reply. Docker can finish stopping a
+// container even after its client timed out and saw it still running.
+func (u *Updater) stop(ctx context.Context, name string, old recreate.Container) error {
+	err := u.docker.Stop(ctx, old.ID)
 	if err == nil {
+		delete(u.pendingStops, name)
 		return nil
 	}
-	if errors.Is(err, dockerapi.Status(http.StatusNotModified)) {
-		return fmt.Errorf("%w: %w", errNothingDone, errors.New("stopped by another client during the update"))
+	if status, ok := errors.AsType[dockerapi.Status](err); ok && status < 500 {
+		// A definite refusal, including 304 (already stopped).
+		return err
 	}
-	c, inspectErr := u.docker.Inspect(ctx, id)
-	switch {
-	case inspectErr != nil:
+	u.pendingStops[name] = pendingStop{old.ID, old.State.StartedAt}
+	c, inspectErr := u.docker.Inspect(ctx, old.ID)
+	if inspectErr != nil {
 		return errors.Join(err, inspectErr)
-	case c.State.Running:
-		return fmt.Errorf("%w: %w", errNothingDone, err)
-	default:
-		return nil
 	}
+	if c.Name != "/"+name || c.State.StartedAt != old.State.StartedAt {
+		return fmt.Errorf("container changed during stop: %w", err)
+	}
+	if c.State.Running {
+		return fmt.Errorf("stop unconfirmed: %w", err)
+	}
+	delete(u.pendingStops, name)
+	return nil
 }
 
 // restore undoes a partial replacement: it deletes the replacement, gives the
@@ -148,25 +137,40 @@ func (u *Updater) stop(ctx context.Context, id string) error {
 // which never stopped). If the replacement cannot be deleted, the old
 // container stays stopped under its recovery name, so that two containers
 // never write the same volumes at once.
-func (u *Updater) restore(ctx context.Context, name, oldID, newID string, renamed, self bool) error {
+func (u *Updater) restore(ctx context.Context, name, oldID, newID, step string, self bool) error {
 	if newID != "" {
 		err := u.docker.Remove(ctx, newID, true)
 		if err != nil && !errors.Is(err, dockerapi.Status(http.StatusNotFound)) {
 			return fmt.Errorf("remove replacement: %w (old container left for manual recovery)", err)
 		}
 	}
-	var errs []error
-	if renamed {
+	renameBack := true
+	if step == "rename" {
+		c, err := u.docker.Inspect(ctx, oldID)
+		switch {
+		case err != nil:
+			// The rename may have happened. Try to restore the name by ID.
+		case c.Name == "/"+name:
+			renameBack = false
+		case c.Name != "/"+name+recoverySuffix:
+			return errors.New("old container has another name; inspect manually")
+		}
+	}
+	if renameBack {
 		if err := u.docker.Rename(ctx, oldID, name); err != nil {
-			errs = append(errs, fmt.Errorf("restore name: %w", err))
+			// A lost reply is safe to proceed past only under the original name.
+			c, inspectErr := u.docker.Inspect(ctx, oldID)
+			if inspectErr != nil || c.Name != "/"+name {
+				return fmt.Errorf("restore name: %w", errors.Join(err, inspectErr))
+			}
 		}
 	}
 	if !self {
 		if err := u.docker.Start(ctx, oldID); err != nil {
-			errs = append(errs, fmt.Errorf("restart: %w", err))
+			return fmt.Errorf("restart: %w", err)
 		}
 	}
-	return errors.Join(errs...)
+	return nil
 }
 
 func (u *Updater) updated(name, image, from, to string, fresh recreate.Image, started time.Time) {
