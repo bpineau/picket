@@ -217,16 +217,24 @@ func TestTransactions(t *testing.T) {
 					script = append(script, pull[0])
 					return
 				}
+				if failure == "stop" || failure == "lost stop reply" {
+					// Watch the stop for no longer than the test can wait.
+					stopMargin = 0
+					t.Cleanup(func() { stopMargin = 5 * time.Second })
+					pull[2].body = strings.Replace(pull[2].body, `"Config":{`, `"Config":{"StopTimeout":0,`, 1)
+				}
 				script = append(script, pull...)
 				if !self {
 					c := post("/containers/" + oldID + "/stop")
 					switch failure {
 					case "stop", "lost stop reply":
-						// An unconfirmed stop can finish before or after inspect.
+						// The reply is lost: the state decides. Still running
+						// once the stop timeout is over, nothing changed.
 						c.status = 500
 						running := failure == "stop"
 						script = append(script, c, get("/containers/"+oldID+"/json", f.container(oldID, "web", running, "")))
 						if running {
+							script = append(script, post("/containers/"+oldID+"/start"))
 							return
 						}
 					case "stopped by another client":
@@ -347,40 +355,21 @@ func TestTransactions(t *testing.T) {
 	}
 }
 
-func TestLostStopFollowedByLateExit(t *testing.T) {
+func TestLostStopReplyIsWatched(t *testing.T) {
 	f := setup(t)
-	f.u.ready = true
-	f.calls = append(f.initial(), f.pull()...)
-	f.calls = append(f.calls, call{"POST /containers/" + oldID + "/stop", "", 0},
-		get("/containers/"+oldID+"/json", f.container(oldID, "web", true, "")))
-	if code := f.u.Run(nil, nil); code != 1 {
-		t.Fatal(code)
+	running := f.container(oldID, "web", true, "")
+	var old recreate.Container
+	if err := json.Unmarshal([]byte(running), &old); err != nil {
+		t.Fatal(err)
 	}
-
-	// The tag can revert while Docker still processes the stop.
-	stillRunning := f.initial()
-	stillRunning[2].body = f.image(oldImage, nextDigest)
-	f.calls = append(f.calls, stillRunning...)
-	if code := f.u.Run(nil, nil); code != 1 {
-		t.Fatal(code)
+	// Docker goes on stopping the container after the reply was lost.
+	f.calls = []call{
+		{"POST /containers/" + oldID + "/stop", "", 500},
+		get("/containers/"+oldID+"/json", running),
+		get("/containers/"+oldID+"/json", f.container(oldID, "web", false, "")),
 	}
-
-	for range 2 {
-		f.calls = append(f.calls, get("/containers/json", "[]"),
-			get("/containers/web/json", f.container(oldID, "web", false, "")))
-		if code := f.u.Run(nil, nil); code != 1 {
-			t.Fatal(code)
-		}
-	}
-	if strings.Count(f.logs.String(), "container stopped after an unconfirmed stop") != 2 {
-		t.Fatal(f.logs.String())
-	}
-
-	// A different container under the name does not inherit the uncertainty.
-	f.calls = append(f.calls, get("/containers/json", "[]"),
-		get("/containers/web/json", f.container(newID, "web", false, "")))
-	if code := f.u.Run(nil, nil); code != 0 || len(f.u.pendingStops) != 0 {
-		t.Fatal(code, f.logs.String())
+	if err := f.u.stop(t.Context(), "web", old); err != nil {
+		t.Fatal(err)
 	}
 }
 

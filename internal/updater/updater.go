@@ -45,10 +45,6 @@ type block struct {
 	err    error
 }
 
-// An unconfirmed stop can finish after the socket request fails. Track the
-// container and its run so that a later exit stays visible to the operator.
-type pendingStop struct{ id, startedAt string }
-
 // cleanup is what remains to delete after a successful replacement.
 type cleanup struct{ oldID, oldImage, newID string }
 
@@ -63,25 +59,23 @@ type Updater struct {
 	ready    bool // the startup checks passed
 	stopping bool // TERM arrived during a self-update handover
 
-	failing      map[string]bool   // containers whose last check failed
-	noted        map[string]string // passive state already logged: pinned or stopped
-	blocked      map[string]block
-	pending      map[string]cleanup
-	pendingStops map[string]pendingStop
+	failing map[string]bool   // containers whose last check failed
+	noted   map[string]string // passive state already logged: pinned or stopped
+	blocked map[string]block
+	pending map[string]cleanup
 }
 
 // New returns an Updater. It contacts neither the daemon nor a registry.
 func New(o Options, d *dockerapi.Client, r *registry.Client, l *slog.Logger) *Updater {
 	return &Updater{
-		Options:      o,
-		docker:       d,
-		registry:     r,
-		log:          l,
-		failing:      map[string]bool{},
-		noted:        map[string]string{},
-		blocked:      map[string]block{},
-		pending:      map[string]cleanup{},
-		pendingStops: map[string]pendingStop{},
+		Options:  o,
+		docker:   d,
+		registry: r,
+		log:      l,
+		failing:  map[string]bool{},
+		noted:    map[string]string{},
+		blocked:  map[string]block{},
+		pending:  map[string]cleanup{},
 	}
 }
 
@@ -113,9 +107,6 @@ func (u *Updater) Run(term, hup <-chan os.Signal) int {
 					break
 				}
 				image, changed, err := u.check(context.Background(), name)
-				if _, pending := u.pendingStops[name]; pending && err == nil {
-					err = errors.New("stop still unconfirmed; inspect manually")
-				}
 				checked++
 				if changed {
 					updated++
@@ -140,7 +131,6 @@ func (u *Updater) Run(term, hup <-chan os.Signal) int {
 			return 0
 		case <-hup:
 			clear(u.blocked)
-			clear(u.pendingStops)
 		case <-time.After(u.Interval):
 		}
 	}
@@ -308,14 +298,6 @@ func (u *Updater) check(ctx context.Context, name string) (string, bool, error) 
 		return "", false, errors.New("no container has exactly this name")
 	}
 	image := c.Config.Image
-	if p, ok := u.pendingStops[name]; ok {
-		switch {
-		case c.ID != p.id || c.State.StartedAt != p.startedAt:
-			delete(u.pendingStops, name)
-		case !c.State.Running:
-			return image, false, errors.New("container stopped after an unconfirmed stop; inspect manually")
-		}
-	}
 	ref, err := registry.Parse(image)
 	if err != nil {
 		return image, false, err

@@ -254,12 +254,12 @@ clone3 rule returns ENOSYS for runtime fallback. The read-only filesystem,
 socket permissions and the published syscall list are complementary controls.
 
 A stop refused as already stopped (HTTP 304) leaves the container alone.
-After a lost reply or daemon server error, picket checks the original ID.
-If that run has stopped under the watched name, the replacement continues.
-Otherwise it remembers the uncertain stop in memory and can retry while the
-container is running. If the same run is found stopped on a later cycle,
-each cycle reports an error for manual inspection. A restart of the target,
-a replacement, or an operator's SIGHUP acknowledges the uncertainty.
+After a lost reply or a daemon server error, Docker may still be stopping
+the container: picket watches the same run (same ID, name and start time)
+until its stop timeout has passed, plus a margin, since Docker kills the
+process then. Seen stopped, the replacement continues. Still running at the
+end, nothing changed: picket makes sure it runs and retries the update at the
+next cycle. A run that changed meanwhile is left to the operator.
 
 After a rename failure, picket checks the old ID. An unexpected third name
 requires manual recovery. If inspection fails, picket tries to restore the
