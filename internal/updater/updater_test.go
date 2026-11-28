@@ -6,6 +6,7 @@ import (
 	"crypto/x509"
 	"encoding/json"
 	"fmt"
+	"io"
 	"log/slog"
 	"net"
 	"net/http"
@@ -14,6 +15,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"testing"
@@ -50,6 +52,9 @@ type fixture struct {
 	calls  []call
 	cursor int
 	delay  atomic.Int64 // nanoseconds before each daemon reply
+
+	mu      sync.Mutex
+	created string // body of the last create request
 }
 
 func setup(t *testing.T) *fixture {
@@ -84,6 +89,12 @@ func setup(t *testing.T) *fixture {
 			full += "?" + r.URL.RawQuery
 		}
 		actual := r.Method + " " + full
+		if actual == "POST /containers/create?name=web" {
+			body, _ := io.ReadAll(r.Body)
+			f.mu.Lock()
+			f.created = string(body)
+			f.mu.Unlock()
+		}
 		if f.cursor >= len(f.calls) {
 			t.Errorf("unexpected %s", actual)
 			w.WriteHeader(500)
@@ -286,6 +297,10 @@ func TestTransactions(t *testing.T) {
 				if failure == "start" || failure == "self start" || failure == "remove replacement" {
 					c.status = 500
 					script = append(script, c)
+					if self {
+						// Is the successor running despite the error? Here, no.
+						script = append(script, get("/containers/"+newID+"/json", f.container(newID, "web", false, "")))
+					}
 					rollback(true, true)
 					return
 				}
@@ -452,7 +467,9 @@ func TestSuccessor(t *testing.T) {
 		get("/containers/json", fmt.Sprintf(`[{"Id":%q,"Names":["/web-picket-old"]}]`, oldID)),
 		get("/containers/"+oldID+"/json", f.container(oldID, "web-picket-old", true, "")),
 		get("/images/"+oldImage+"/json", f.image(oldImage, prevDigest)), get("/images/"+newImage+"/json", f.image(newImage, nextDigest)),
-		get("/containers/"+newID+"/json", self), remove(oldID, true), {"DELETE /images/" + oldImage, "", 200}}
+		get("/containers/"+newID+"/json", self),
+		get("/containers/"+oldID+"/json", f.container(oldID, "web-picket-old", true, "")), // recheck
+		remove(oldID, true), {"DELETE /images/" + oldImage, "", 200}}
 	if err := f.u.prepare(t.Context()); err != nil {
 		t.Fatal(err)
 	}
@@ -669,5 +686,63 @@ func TestLateHealthReportDoesNotCount(t *testing.T) {
 	cfg := &recreate.Config{Healthcheck: &recreate.Healthcheck{Test: []string{"CMD", "check"}}}
 	if err := f.u.prove(t.Context(), newID, cfg); err == nil {
 		t.Fatal("accepted a health report after the deadline")
+	}
+}
+
+func TestReplacementKeepsChangesMadeDuringThePull(t *testing.T) {
+	f := setup(t)
+	script := f.initial()
+	pull := f.pull()
+	// The operator raised the memory limit while the pull ran.
+	pull[2].body = strings.Replace(pull[2].body, `"HostConfig":{}`, `"HostConfig":{"Memory":67108864}`, 1)
+	script = append(script, pull...)
+	healthy := f.container(newID, "web", true, "healthy")
+	script = append(script,
+		post("/containers/"+oldID+"/stop"),
+		post("/containers/"+oldID+"/rename?name=web-picket-old"),
+		call{"POST /containers/create?name=web", fmt.Sprintf(`{"Id":%q}`, newID), 201},
+		get("/containers/"+newID+"/json", f.container(newID, "web", false, "")),
+		post("/containers/"+newID+"/start"),
+		get("/containers/"+newID+"/json", healthy),
+		get("/containers/web/json", healthy),
+		remove(oldID, false),
+		call{"DELETE /images/" + oldImage, "", 200},
+	)
+	f.calls = script
+	if _, changed, err := f.u.check(t.Context(), "web"); err != nil || !changed {
+		t.Fatal(changed, err)
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if !strings.Contains(f.created, `"Memory":67108864`) {
+		t.Fatal("create used a stale inspect:", f.created)
+	}
+}
+
+func TestLocalImageIDIsPinned(t *testing.T) {
+	id := "sha256:30ecbe150909" + strings.Repeat("0", 52)
+	for _, tc := range []struct {
+		ref  string
+		want bool
+	}{
+		{"30ecbe150909", true},
+		{id, true},
+		{"30ecbe150909" + strings.Repeat("0", 52), true},
+		{"30ecbe15090a", false}, // another image
+		{"busybox", false},
+		{"", false},
+	} {
+		if localImageID(tc.ref, id) != tc.want {
+			t.Error(tc)
+		}
+	}
+}
+
+func TestPausedReplacementIsNotProven(t *testing.T) {
+	f := setup(t)
+	paused := strings.Replace(f.container(newID, "web", true, ""), `"Running":true`, `"Paused":true,"Running":true`, 1)
+	f.calls = []call{get("/containers/"+newID+"/json", paused)}
+	if err := f.u.prove(t.Context(), newID, &recreate.Config{}); err == nil {
+		t.Fatal("a paused replacement passed the proof")
 	}
 }

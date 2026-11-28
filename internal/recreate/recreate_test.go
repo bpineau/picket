@@ -103,3 +103,51 @@ func TestAnonymousBindModes(t *testing.T) {
 		t.Fatal(string(b))
 	}
 }
+
+func derive(t *testing.T, container, image string) map[string]any {
+	t.Helper()
+	var c Container
+	var i Image
+	if err := json.Unmarshal([]byte(container), &c); err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal([]byte(image), &i); err != nil {
+		t.Fatal(err)
+	}
+	b, err := Derive(c, i)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got map[string]any
+	if err := json.Unmarshal(b, &got); err != nil {
+		t.Fatal(err)
+	}
+	return got
+}
+
+func TestHealthcheckKeepsOnlyOverriddenFields(t *testing.T) {
+	// The operator changed only the retries; Docker filled the rest from the image.
+	got := derive(t,
+		`{"Config":{"Image":"web","Healthcheck":{"Test":["CMD","old-check"],"Interval":5,"Retries":4}},"HostConfig":{}}`,
+		`{"Config":{"Healthcheck":{"Test":["CMD","old-check"],"Interval":5,"Retries":2}}}`)
+	want := map[string]any{"Retries": float64(4)}
+	if !reflect.DeepEqual(got["Healthcheck"], want) {
+		t.Fatalf("got %v, want %v", got["Healthcheck"], want)
+	}
+
+	got = derive(t,
+		`{"Config":{"Image":"web","Healthcheck":{"Test":["NONE"]}},"HostConfig":{}}`,
+		`{"Config":{"Healthcheck":{"Test":["CMD","check"]}}}`)
+	if !reflect.DeepEqual(got["Healthcheck"], map[string]any{"Test": []any{"NONE"}}) {
+		t.Fatal("disabled healthcheck lost:", got["Healthcheck"])
+	}
+}
+
+func TestSharedNetworkNamespaceDropsInheritedNames(t *testing.T) {
+	got := derive(t,
+		`{"Id":"aaaaaaaaaaaa1","Config":{"Image":"web","Hostname":"owner","Domainname":"example.com"},"HostConfig":{"NetworkMode":"container:owner"}}`,
+		`{"Config":{}}`)
+	if got["Hostname"] != nil || got["Domainname"] != nil {
+		t.Fatal("inherited names kept:", got)
+	}
+}

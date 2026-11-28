@@ -16,6 +16,7 @@ import (
 	"net/http"
 	"net/url"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -196,8 +197,11 @@ func (c *Client) Check(ctx context.Context) error {
 	lo, err1 := minorVersion(v.MinAPIVersion)
 	hi, err2 := minorVersion(v.APIVersion)
 	pinned, _ := minorVersion(Version)
-	if err1 != nil || err2 != nil || lo > pinned || hi < pinned {
-		return fmt.Errorf("daemon supports Engine API %s to %s, not %s", v.MinAPIVersion, v.APIVersion, Version)
+	if err1 != nil || err2 != nil {
+		return errors.New("daemon reported an invalid Engine API version")
+	}
+	if lo > pinned || hi < pinned {
+		return fmt.Errorf("daemon supports Engine API 1.%d to 1.%d, not %s", lo, hi, Version)
 	}
 	return nil
 }
@@ -211,9 +215,9 @@ func minorVersion(s string) (int, error) {
 	return n, nil
 }
 
-// Leftovers returns the IDs of containers, stopped ones included, whose name
-// is exactly name.
-func (c *Client) Leftovers(ctx context.Context, name string) ([]string, error) {
+// Leftover returns the ID of the container, stopped ones included, named
+// exactly name, or "" when there is none.
+func (c *Client) Leftover(ctx context.Context, name string) (string, error) {
 	filters, _ := json.Marshal(map[string][]string{"name": {"^/" + regexp.QuoteMeta(name) + "$"}})
 	query := url.Values{"all": {"1"}, "filters": {string(filters)}}
 	var list []struct {
@@ -221,21 +225,19 @@ func (c *Client) Leftovers(ctx context.Context, name string) ([]string, error) {
 		Names []string
 	}
 	if err := c.call(ctx, "GET", "/containers/json", query, nil, &list); err != nil {
-		return nil, err
+		return "", err
 	}
-	var ids []string
+	var found string
 	for _, v := range list {
-		for _, n := range v.Names {
-			if n != "/"+name {
-				continue
-			}
-			if !objectID.MatchString(v.ID) {
-				return nil, errors.New("invalid container ID in list")
-			}
-			ids = append(ids, v.ID)
+		if !slices.Contains(v.Names, "/"+name) {
+			continue
 		}
+		if !objectID.MatchString(v.ID) || found != "" {
+			return "", errors.New("invalid or ambiguous container list")
+		}
+		found = v.ID
 	}
-	return ids, nil
+	return found, nil
 }
 
 // Inspect reads one container by name or ID.
@@ -262,10 +264,14 @@ func (c *Client) Image(ctx context.Context, ref string) (recreate.Image, error) 
 	return o, nil
 }
 
-// Pull returns the manifest digest reported by the daemon for repo:tag.
+// Pull returns the manifest digest reported by the daemon for repo:tag, pulled
+// for platform (os/arch[/variant]) when it is not empty.
 // The daemon can report an error after answering 200, so read to the end.
-func (c *Client) Pull(ctx context.Context, repo, tag, auth string) (string, error) {
+func (c *Client) Pull(ctx context.Context, repo, tag, platform, auth string) (string, error) {
 	query := url.Values{"fromImage": {repo}, "tag": {tag}}
+	if platform != "" {
+		query.Set("platform", platform)
+	}
 	r, err := c.request(ctx, "POST", "/images/create", query, nil, auth)
 	if err != nil {
 		return "", err

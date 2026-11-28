@@ -91,24 +91,48 @@ type Container struct {
 		Networks map[string]Endpoint
 	}
 	State struct {
-		Running   bool
-		StartedAt string
-		Health    *struct{ Status string }
+		Running    bool
+		Paused     bool
+		Restarting bool
+		StartedAt  string // identifies one run of the container
+		Health     *struct{ Status string }
 	}
 	RestartCount int
 }
 
-// Healthy reports whether the container runs and its healthcheck passes.
+// Active reports whether the container runs and serves: running, neither
+// paused nor restarting.
+func (c *Container) Active() bool {
+	return c.State.Running && !c.State.Paused && !c.State.Restarting
+}
+
+// Healthy reports whether the container is active and its healthcheck passes.
 func (c *Container) Healthy() bool {
-	return c.State.Running && c.State.Health != nil && c.State.Health.Status == "healthy"
+	return c.Active() && c.State.Health != nil && c.State.Health.Status == "healthy"
 }
 
 // Image is an image inspect: its ID, the defaults it gives its containers,
 // and the registry digests it is known by.
 type Image struct {
-	ID          string
-	Config      *Config
-	RepoDigests []string
+	ID           string
+	Config       *Config
+	RepoDigests  []string
+	Os           string
+	Architecture string
+	Variant      string
+}
+
+// Platform returns the image's platform as Docker's platform parameter
+// expects it, such as linux/arm64/v8, or "" when the image does not say.
+func (i *Image) Platform() string {
+	if i.Os == "" || i.Architecture == "" {
+		return ""
+	}
+	p := i.Os + "/" + i.Architecture
+	if i.Variant != "" {
+		p += "/" + i.Variant
+	}
+	return p
 }
 
 // Derive returns the create request for a replacement of old, running its
@@ -129,17 +153,23 @@ func Derive(old Container, image Image) ([]byte, error) {
 		return nil, errors.New("cannot replace an auto-remove container safely")
 	}
 	config := withoutDefaults(*old.Config, *image.Config)
-	if len(old.ID) >= 12 && config.Hostname == old.ID[:12] {
+	mode, err := hostField[string](old.HostConfig, "NetworkMode")
+	if err != nil {
+		return nil, err
+	}
+	switch {
+	case strings.HasPrefix(mode, "container:"):
+		// The names come from the namespace's owner, and Docker refuses
+		// them on a container that joins it.
+		config.Hostname, config.Domainname = "", ""
+	case len(old.ID) >= 12 && config.Hostname == old.ID[:12]:
 		config.Hostname = "" // Docker's default; the replacement gets its own
 	}
 	host := maps.Clone(old.HostConfig)
 	if err := preserveVolumes(old, host); err != nil {
 		return nil, err
 	}
-	networking, err := endpoints(old)
-	if err != nil {
-		return nil, err
-	}
+	networking := endpoints(old, mode)
 	return json.Marshal(struct {
 		Config
 		HostConfig       map[string]json.RawMessage
@@ -161,7 +191,7 @@ func withoutDefaults(c, d Config) Config {
 	c.ExposedPorts = overrides(c.ExposedPorts, d.ExposedPorts)
 	clearIfEqual(&c.Cmd, d.Cmd)
 	clearIfEqual(&c.Entrypoint, d.Entrypoint)
-	clearIfEqual(&c.Healthcheck, d.Healthcheck)
+	c.Healthcheck = healthOverrides(c.Healthcheck, d.Healthcheck)
 	clearIfEqual(&c.Shell, d.Shell)
 	clearIfEqual(&c.OnBuild, d.OnBuild)
 	clearIfEqual(&c.User, d.User)
@@ -178,6 +208,29 @@ func overrides[V comparable](effective, defaults map[string]V) map[string]V {
 		return ok && d == v
 	})
 	return out
+}
+
+// healthOverrides keeps the healthcheck fields the operator set. Docker fills
+// each field left unset from the image, one by one, so a single override (the
+// retries, say) leaves the image's command in the inspect: kept whole, it
+// would freeze the old image's command into the replacement.
+func healthOverrides(c, d *Healthcheck) *Healthcheck {
+	if c == nil || d == nil {
+		return c
+	}
+	h := *c
+	if slices.Equal(h.Test, d.Test) {
+		h.Test = nil
+	}
+	clearIfEqual(&h.Interval, d.Interval)
+	clearIfEqual(&h.Timeout, d.Timeout)
+	clearIfEqual(&h.StartPeriod, d.StartPeriod)
+	clearIfEqual(&h.StartInterval, d.StartInterval)
+	clearIfEqual(&h.Retries, d.Retries)
+	if reflect.DeepEqual(h, Healthcheck{}) {
+		return nil
+	}
+	return &h
 }
 
 // clearIfEqual resets *field to its zero value when it equals the default.
@@ -208,16 +261,12 @@ type networkingConfig struct {
 // endpoints returns the network endpoints to create, or nil when the network
 // mode shares another namespace (host, none, container:<id>) and so accepts
 // none.
-func endpoints(old Container) (*networkingConfig, error) {
-	mode, err := hostField[string](old.HostConfig, "NetworkMode")
-	if err != nil {
-		return nil, err
-	}
+func endpoints(old Container, mode string) *networkingConfig {
 	shared := mode == "host" || mode == "none" || strings.HasPrefix(mode, "container:")
 	if shared || len(old.NetworkSettings.Networks) == 0 {
-		return nil, nil
+		return nil
 	}
-	return &networkingConfig{old.NetworkSettings.Networks}, nil
+	return &networkingConfig{old.NetworkSettings.Networks}
 }
 
 // preserveVolumes makes every volume of old explicit in host, so that the

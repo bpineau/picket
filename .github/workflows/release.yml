@@ -52,7 +52,7 @@ jobs:
           echo "name=$image" >> "$GITHUB_OUTPUT"
           echo "digest=$digest" >> "$GITHUB_OUTPUT"
 
-      - name: Verify both pushed binaries and tag the checked index
+      - name: Verify both pushed binaries
         env:
           GH_TOKEN: ${{ github.token }}
           NAME: ${{ steps.image.outputs.name }}
@@ -62,7 +62,7 @@ jobs:
           repo="${NAME#ghcr.io/}"
           type=application/vnd.oci.image.index.v1+json
           token="$(curl -fsS -u "$GITHUB_ACTOR:$GH_TOKEN" \
-            "https://ghcr.io/token?service=ghcr.io&scope=repository:$repo:pull,push" | jq -er .token)"
+            "https://ghcr.io/token?service=ghcr.io&scope=repository:$repo:pull" | jq -er .token)"
           curl -fsS -H "Authorization: Bearer $token" -H "Accept: $type" \
             -o "$RUNNER_TEMP/index.json" "https://ghcr.io/v2/$repo/manifests/$DIGEST"
           test "sha256:$(sha256sum < "$RUNNER_TEMP/index.json" | cut -d' ' -f1)" = "$DIGEST"
@@ -76,6 +76,27 @@ jobs:
             docker rm "$id" > /dev/null
             echo "$(cut -d' ' -f1 "dist/sha256-$arch.txt")  $RUNNER_TEMP/pushed-$arch" | sha256sum -c -
           done
+
+      - uses: actions/attest-build-provenance@96278af6caaf10aea03fd8d33a09a777ca52d62f # v3.2.0
+        with:
+          subject-name: ${{ steps.image.outputs.name }}
+          subject-digest: ${{ steps.image.outputs.digest }}
+          push-to-registry: true
+
+      # Last: a tag-following deployment can pull the release only once it is
+      # verified and attested. The checked index is copied byte for byte, so
+      # the tag names exactly the digest verified above.
+      - name: Tag the verified and attested index
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NAME: ${{ steps.image.outputs.name }}
+          DIGEST: ${{ steps.image.outputs.digest }}
+        run: |
+          set -euo pipefail
+          repo="${NAME#ghcr.io/}"
+          type=application/vnd.oci.image.index.v1+json
+          token="$(curl -fsS -u "$GITHUB_ACTOR:$GH_TOKEN" \
+            "https://ghcr.io/token?service=ghcr.io&scope=repository:$repo:pull,push" | jq -er .token)"
           tagged="$(curl -fsS -X PUT -H "Authorization: Bearer $token" -H "Content-Type: $type" \
             --data-binary "@$RUNNER_TEMP/index.json" -D - -o /dev/null \
             "https://ghcr.io/v2/$repo/manifests/$GITHUB_REF_NAME" |
@@ -88,9 +109,3 @@ jobs:
             sha256sum picket-seccomp.json
             echo '~~~'
           } >> "$GITHUB_STEP_SUMMARY"
-
-      - uses: actions/attest-build-provenance@96278af6caaf10aea03fd8d33a09a777ca52d62f # v3.2.0
-        with:
-          subject-name: ${{ steps.image.outputs.name }}
-          subject-digest: ${{ steps.image.outputs.digest }}
-          push-to-registry: true

@@ -14,8 +14,10 @@ written to be read: these rules come before any feature.
    if it is small and obvious.
 3. **Untrusted input is parsed in one identified place**, with bounded reads
    and strict decoding into fixed structs: registry headers and bodies, token
-   responses, image metadata. Nothing from a registry or an image chooses an
-   endpoint, a credential or a behaviour.
+   responses, image metadata. Nothing from a registry or an image chooses a
+   Docker endpoint, a container, where credentials go, or a behaviour. A
+   registry's token challenge can name its token service, which then gets an
+   anonymous request unless the operator approved it.
 4. **Fail safe, fail loudly.** Never remove a container before its replacement
    is proven up. Never exit on an error after start: log it, retry at the next
    cycle, keep logging it while it lasts.

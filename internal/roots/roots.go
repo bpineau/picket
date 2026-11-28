@@ -6,7 +6,9 @@ import (
 	_ "embed"
 )
 
-// Mozilla roots published at https://curl.se/ca/cacert.pem, dated 2026-11-05.
+// Mozilla roots published at https://curl.se/ca/cacert.pem, dated 2026-11-05,
+// distributed under the Mozilla Public License 2.0
+// (https://curl.se/docs/caextract.html).
 // SHA-256 verified against https://curl.se/ca/cacert.pem.sha256:
 // 427c064216761a1e72a8b30f0d954d08cb6e4435a82091fb865afd20c8497285
 //

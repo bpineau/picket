@@ -8,7 +8,9 @@ It is written in Go with the standard library only, listens on nothing, logs
 every decision to stdout, and is meant to be read in full before being trusted
 with the Docker socket.
 
-License: MIT.
+License: MIT. The embedded CA bundle, `internal/roots/cacert.pem`, is
+Mozilla's root store as published by curl, distributed under the Mozilla
+Public License 2.0.
 
 ## Configuration
 
@@ -34,8 +36,10 @@ Command-line flags take precedence.
 Recreation keeps the host configuration, including resource limits, port
 bindings and security options. It subtracts matching old image defaults
 from the container configuration so a changed command, environment, label
-or healthcheck can take effect. An explicit value identical to the old
-default is indistinguishable from an inherited value. Compose labels,
+or healthcheck can take effect; the healthcheck field by field, as Docker
+merges it, so overriding the retries alone keeps the new image's command. An
+explicit value identical to the old default is indistinguishable from an
+inherited value. Compose labels,
 volume data, network aliases and static IP settings follow the container.
 Docker assigns fresh endpoint IDs and dynamic addresses.
 
@@ -71,8 +75,10 @@ exact registry=realm pair supplied by the operator. Ports are significant.
 Other token services receive an anonymous request.
 
 Mount a Docker config.json read-only for private images. Its `auths` entries
-can contain `auth` or username and password. A watched registry using
-`credsStore` or `credHelpers` requires an inline credential instead.
+can contain `auth` or username and password. picket never runs a credential
+helper: the mounted file must hold an inline credential for each watched
+private registry and must not name a `credsStore`, nor a `credHelpers` entry
+for a watched registry, or picket refuses to start.
 For private GHCR packages, use a dedicated token with `read:packages`.
 The file is read again at every cycle, so it must be readable by picket's
 user (uid 65534 in the example below). Public GHCR packages normally work
@@ -87,19 +93,24 @@ can contain credentials and are omitted.
 ## Operation and recovery
 
 picket checks at startup, then sleeps for the interval after each cycle.
-It skips stopped containers and digest pins, and reports each once when the
-container enters that state. For a running container it compares the remote
+It skips stopped containers and pinned ones (an image reference with a
+digest, or a local image ID such as `docker run 30ecbe150909` records), and
+reports each once when the container enters that state. For a running container it compares the remote
 manifest digest with the local image's RepoDigests. If they differ, it pulls
-the tag and reads the manifest digest from Docker's pull progress. Before
+the tag, for the platform of the image it runs, and reads the manifest
+digest from Docker's pull progress. Before
 stopping the container it checks that the tagged image has that digest and
 that the digest is not blocked. A missing or conflicting digest fails the
 check. If the pulled image is already running, picket skips the replacement.
 A locally built image may have no previous manifest digest.
 
-The old container is stopped with its configured signal and timeout, then
-renamed with the suffix `-picket-old`. Its replacement must become healthy
-or, without a healthcheck, stay running through the settle period without a
-restart. Health polling reserves time for a final inspect before the deadline. An auto-remove container cannot retain a rollback copy and is
+The replacement is derived from a last inspect of the old container, made
+after the pull, so a change made meanwhile is kept. The old container is
+stopped with its configured signal and timeout, then renamed with the suffix
+`-picket-old`. Its replacement must become healthy or, without a
+healthcheck, stay active (running, neither paused nor restarting) in the same
+run through the settle period. Health polling reserves time for a final
+inspect before the deadline. An auto-remove container cannot retain a rollback copy and is
 refused. After verification picket removes the previous container and asks
 Docker to remove its image. A conflict leaves the image in place and logs
 `image kept` with reason `Docker HTTP 409`. Another container or additional
@@ -122,6 +133,31 @@ handover, the predecessor waits. Self-update requires both containers to be
 able to run briefly together (for example, without a shared fixed host port).
 The successor must be able to identify a single digest for its own repository.
 Pin picket by digest to review and deploy each new version manually.
+
+A stop refused as already stopped (HTTP 304) leaves the container alone.
+After a lost reply or daemon server error, picket checks the same ID, name
+and start time. It polls for the configured stop timeout (up to five
+minutes) plus five seconds, or for 15 seconds if the timeout is unset or
+unlimited. Docker keeps its own stop timeout. If the same run stops during
+this check, the replacement continues. Otherwise picket leaves the
+container alone and moves on to the next target. It can retry an update
+while the same run is still running. Each cycle reports an unresolved stop,
+including a later exit, until a stop is confirmed, the target is restarted
+or replaced, or the operator acknowledges it with SIGHUP.
+
+This tracking is in memory. If picket itself exits between sending the
+stop and renaming the old container, the recovery name may not exist.
+Check the original name and the last `recreate` step before taking action.
+
+After a rename failure, picket checks the old ID. An unexpected third name
+requires manual recovery. If inspection fails, picket tries to restore the
+original name by ID. If that rename also fails, it checks the name before
+restarting. An unconfirmed restoration is reported as `restored=false`.
+If Docker refuses to remove a failed
+replacement, picket retains the old container for manual recovery, so two
+processes cannot write its volumes together. A predecessor restarted under
+its recovery name also waits for manual recovery. On explicit TERM during
+handover, a predecessor may retire once it verifies the successor itself.
 
 ## Log contract
 
@@ -249,31 +285,11 @@ If the daemon requires a CA for loopback, run on a disposable host with
 The profile defaults to EPERM. It includes the calls traced during a real
 cycle on both Linux architectures, runtime signal and thread operations,
 and the calls runc needs between installing seccomp and executing picket.
-It restricts socket families, file open flags and clone flags. A separate
+It restricts socket families, file opens (never creating, truncating or
+appending) and clone flags. Opening an existing file for writing stays
+allowed: runc reopens its exec fifo for writing after installing the
+profile, so a read-only rule stops the container from starting. The
+read-only root filesystem is what keeps picket from writing files. A separate
 clone3 rule returns ENOSYS for runtime fallback. The read-only filesystem,
 socket permissions and the published syscall list are complementary controls.
 
-A stop refused as already stopped (HTTP 304) leaves the container alone.
-After a lost reply or daemon server error, picket checks the same ID, name
-and start time. It polls for the configured stop timeout (up to five
-minutes) plus five seconds, or for 15 seconds if the timeout is unset or
-unlimited. Docker keeps its own stop timeout. If the same run stops during
-this check, the replacement continues. Otherwise picket leaves the
-container alone and moves on to the next target. It can retry an update
-while the same run is still running. Each cycle reports an unresolved stop,
-including a later exit, until a stop is confirmed, the target is restarted
-or replaced, or the operator acknowledges it with SIGHUP.
-
-This tracking is in memory. If picket itself exits between sending the
-stop and renaming the old container, the recovery name may not exist.
-Check the original name and the last `recreate` step before taking action.
-
-After a rename failure, picket checks the old ID. An unexpected third name
-requires manual recovery. If inspection fails, picket tries to restore the
-original name by ID. If that rename also fails, it checks the name before
-restarting. An unconfirmed restoration is reported as `restored=false`.
-If Docker refuses to remove a failed
-replacement, picket retains the old container for manual recovery, so two
-processes cannot write its volumes together. A predecessor restarted under
-its recovery name also waits for manual recovery. On explicit TERM during
-handover, a predecessor may retire once it verifies the successor itself.

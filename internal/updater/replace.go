@@ -12,28 +12,34 @@ import (
 	"github.com/bpineau/picket/internal/registry"
 )
 
-// replace swaps the running container old for one created from body, which
-// must run the image fresh, and rolls back on any failure. It reports whether
-// the swap happened; to is the manifest digest being deployed.
+// replace swaps the running container old, which runs oldImage, for one that
+// runs fresh, and rolls back on any failure. It reports whether the swap
+// happened; to is the manifest digest being deployed.
 //
 // The old container is never deleted before its replacement is proven up:
 // until then it is only stopped and renamed to <name>-picket-old. When picket
 // replaces its own container it does not stop it, since it could not then
 // create its successor: the successor deletes it instead (see takeover).
 func (u *Updater) replace(ctx context.Context, name string, old recreate.Container,
-	fresh recreate.Image, body []byte, from, to string) (bool, error) {
+	oldImage, fresh recreate.Image, from, to string) (bool, error) {
 	started := time.Now()
 	image := old.Config.Image
 	self := old.ID == u.SelfID
 
 	// The pull can be long: go on only if the container inspected before it
-	// still runs under the watched name.
+	// still runs the same image under the watched name, and derive the
+	// replacement from this last inspect, so that a change the operator made
+	// meanwhile (a memory limit, a network) is kept.
 	now, err := u.docker.Inspect(ctx, old.ID)
 	if err != nil {
 		return false, err
 	}
-	if now.Name != "/"+name || !now.State.Running {
+	if now.Name != "/"+name || !now.State.Running || now.Image != old.Image {
 		return false, errors.New("container changed during pull")
+	}
+	body, err := recreate.Derive(now, oldImage)
+	if err != nil {
+		return false, err
 	}
 
 	var newID string
@@ -67,7 +73,7 @@ func (u *Updater) replace(ctx context.Context, name string, old recreate.Contain
 	// The image can be retagged between the pull and the create: never start
 	// a container that does not run the image that was just pulled.
 	created, err := u.docker.Inspect(ctx, newID)
-	if err == nil && (created.Image != fresh.ID || created.Name != "/"+name) {
+	if err == nil && (created.ID != newID || created.Image != fresh.ID || created.Name != "/"+name) {
 		err = errors.New("created container does not run the pulled image under the watched name")
 	}
 	if err != nil {
@@ -75,7 +81,9 @@ func (u *Updater) replace(ctx context.Context, name string, old recreate.Contain
 	}
 
 	u.step(name, "start")
-	if err := u.docker.Start(ctx, newID); err != nil {
+	if err := u.docker.Start(ctx, newID); err != nil && (!self || !u.isRunning(ctx, newID)) {
+		// A successor that runs despite the error may already be taking
+		// over: deleting it now could leave no picket at all.
 		return fail("start", err)
 	}
 
@@ -103,6 +111,12 @@ func (u *Updater) replace(ctx context.Context, name string, old recreate.Contain
 
 func (u *Updater) step(name, step string) {
 	u.log.Info("recreate", "container", name, "step", step)
+}
+
+// isRunning reports whether container id is known to be running.
+func (u *Updater) isRunning(ctx context.Context, id string) bool {
+	c, err := u.docker.Inspect(ctx, id)
+	return err == nil && c.State.Running
 }
 
 // stopObservation is a polling budget, not a guarantee of when the process
@@ -227,9 +241,10 @@ func (u *Updater) clean(ctx context.Context, name string, p *cleanup) error {
 }
 
 // prove waits until a new container is up: healthy before HealthTimeout when
-// it has a healthcheck, otherwise running without a restart for the whole
-// Settle period. A container that stops fails at once, and a health report
-// that arrives after the deadline does not count.
+// it has a healthcheck, otherwise active (running, neither paused nor
+// restarting) in one and the same run for the whole Settle period. A
+// container that stops fails at once, and a health report that arrives after
+// the deadline does not count.
 func (u *Updater) prove(ctx context.Context, id string, config *recreate.Config) error {
 	health := config.HasHealthcheck()
 	wait := u.Settle
@@ -238,6 +253,7 @@ func (u *Updater) prove(ctx context.Context, id string, config *recreate.Config)
 	}
 	deadline := time.Now().Add(wait)
 	late := errors.New("replacement not healthy before the deadline")
+	var run string // StartedAt of the first observation
 	for {
 		limit := time.Now().Add(5 * time.Second)
 		if health {
@@ -260,8 +276,13 @@ func (u *Updater) prove(ctx context.Context, id string, config *recreate.Config)
 			return errors.New("replacement exited")
 		case health && c.Healthy():
 			return nil
-		case !health && c.RestartCount != 0:
+		case !health && (c.RestartCount != 0 || (run != "" && c.State.StartedAt != run)):
 			return errors.New("replacement restarted")
+		case !health && !c.Active():
+			return errors.New("replacement paused or restarting")
+		}
+		if run == "" {
+			run = c.State.StartedAt
 		}
 		remaining := time.Until(deadline)
 		if !health && remaining <= 0 {
@@ -352,6 +373,11 @@ func (u *Updater) takeover(ctx context.Context, name string, self recreate.Conta
 	}
 	if err := u.prove(ctx, self.ID, self.Config); err != nil {
 		return err
+	}
+	// The proof can take minutes: check again that the predecessor is still
+	// the recovery copy, not a container the operator restored meanwhile.
+	if again, err := u.docker.Inspect(ctx, predecessorID); err != nil || again.Name != old.Name {
+		return errors.Join(errors.New("predecessor changed during the successor's proof"), err)
 	}
 	u.log.Info("leftover", "container", name+recoverySuffix, "action", "remove predecessor")
 	if err := u.docker.Remove(ctx, predecessorID, true); err != nil {

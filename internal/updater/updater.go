@@ -114,8 +114,8 @@ func (u *Updater) Run(term, hup <-chan os.Signal) int {
 					break
 				}
 				image, changed, err := u.check(context.Background(), name)
-				if _, pending := u.unconfirmed[name]; pending && err == nil {
-					err = errors.New("stop still unconfirmed; inspect manually")
+				if _, pending := u.unconfirmed[name]; pending && !errors.Is(err, errLateStop) {
+					err = errors.Join(err, errors.New("stop still unconfirmed; inspect manually"))
 				}
 				checked++
 				if changed {
@@ -254,7 +254,7 @@ func (u *Updater) rejectHelpers(ctx context.Context) error {
 			continue // reported by the cycle
 		}
 		ref, err := registry.Parse(c.Config.Image)
-		if err != nil || ref.Digest != "" {
+		if err != nil || ref.Digest != "" || localImageID(c.Config.Image, c.Image) {
 			continue
 		}
 		if _, err := credentials.Lookup(u.CredentialsFile, ref.Host); errors.Is(err, credentials.ErrHelper) {
@@ -282,13 +282,29 @@ func (u *Updater) completeSelfUpdate(ctx context.Context) error {
 		if self.Name != "/"+name {
 			continue
 		}
-		ids, err := u.docker.Leftovers(ctx, name+recoverySuffix)
-		if err != nil || len(ids) == 0 || u.DryRun {
+		predecessor, err := u.docker.Leftover(ctx, name+recoverySuffix)
+		if err != nil || predecessor == "" || u.DryRun {
 			return err
 		}
-		return u.takeover(ctx, name, self, ids[0])
+		return u.takeover(ctx, name, self, predecessor)
 	}
 	return nil
+}
+
+// errLateStop reports a container that stopped after a stop whose reply was
+// lost: picket cannot tell whether that was its own stop.
+var errLateStop = errors.New("container stopped after an unconfirmed stop; inspect manually")
+
+// localImageID reports whether ref names the container's image by its ID or a
+// prefix of it, as "docker run 30ecbe150909" records it: such a container is
+// pinned to a local image, with no tag to follow, although ref would also
+// parse as a Docker Hub repository name.
+func localImageID(ref, imageID string) bool {
+	id := strings.TrimPrefix(ref, "sha256:")
+	if id == "" || strings.Trim(id, "0123456789abcdef") != "" {
+		return false
+	}
+	return strings.HasPrefix(strings.TrimPrefix(imageID, "sha256:"), id)
 }
 
 // check brings one container up to date. It returns the container's image
@@ -314,7 +330,7 @@ func (u *Updater) check(ctx context.Context, name string) (string, bool, error) 
 		case run != runOf(c):
 			delete(u.unconfirmed, name)
 		case !c.State.Running:
-			return image, false, errors.New("container stopped after an unconfirmed stop; inspect manually")
+			return image, false, errLateStop
 		}
 	}
 	ref, err := registry.Parse(image)
@@ -322,7 +338,7 @@ func (u *Updater) check(ctx context.Context, name string) (string, bool, error) 
 		return image, false, err
 	}
 	switch {
-	case ref.Digest != "":
+	case ref.Digest != "", localImageID(image, c.Image):
 		u.note(name, "pinned", image)
 		return image, false, nil
 	case !c.State.Running:
@@ -361,7 +377,7 @@ func (u *Updater) check(ctx context.Context, name string) (string, bool, error) 
 		return image, false, nil
 	}
 
-	to, err := u.docker.Pull(ctx, ref.Repository(), ref.Tag, remote.PullAuth(ref.Host))
+	to, err := u.docker.Pull(ctx, ref.Repository(), ref.Tag, old.Platform(), remote.PullAuth(ref.Host))
 	if err != nil {
 		return image, false, err
 	}
@@ -387,11 +403,7 @@ func (u *Updater) check(ctx context.Context, name string) (string, bool, error) 
 		return image, false, errors.New("cannot identify a unique successor digest")
 	}
 	delete(u.blocked, name)
-	body, err := recreate.Derive(c, old)
-	if err != nil {
-		return image, false, err
-	}
-	changed, err := u.replace(ctx, name, c, fresh, body, from, to)
+	changed, err := u.replace(ctx, name, c, old, fresh, from, to)
 	return image, changed, err
 }
 
@@ -412,8 +424,8 @@ func (u *Updater) finishCleanup(ctx context.Context, name string) error {
 // refuseLeftover fails while a recovery copy of name exists: an interrupted
 // replacement that only the operator can settle.
 func (u *Updater) refuseLeftover(ctx context.Context, name string) error {
-	ids, err := u.docker.Leftovers(ctx, name+recoverySuffix)
-	if err != nil || len(ids) == 0 {
+	id, err := u.docker.Leftover(ctx, name+recoverySuffix)
+	if err != nil || id == "" {
 		return err
 	}
 	u.log.Warn("leftover", "container", name+recoverySuffix, "action", "inspect manually")

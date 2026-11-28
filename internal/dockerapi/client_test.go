@@ -98,7 +98,7 @@ func TestPullErrorsDiscardUntrustedDetails(t *testing.T) {
 		{200, `{"error":"write /SECRET: no space left on device"}`, "no space left on device"},
 		{200, `{"error":"toomanyrequests: You have reached your pull rate limit"}`, "toomanyrequests"},
 	} {
-		_, err := daemon(t, tc.status, tc.body).Pull(t.Context(), "example.com/web", "latest", "")
+		_, err := daemon(t, tc.status, tc.body).Pull(t.Context(), "example.com/web", "latest", "", "")
 		if err == nil || strings.Contains(err.Error(), "SECRET") || !strings.Contains(err.Error(), tc.want) {
 			t.Error(tc.body, err)
 		}
@@ -123,7 +123,7 @@ func TestPullRequiresAConsistentDigest(t *testing.T) {
 		{"late error", progress(a) + `{"error":"manifest unknown"}`, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			got, err := daemon(t, 200, tc.stream).Pull(t.Context(), "example.com/web", "latest", "")
+			got, err := daemon(t, 200, tc.stream).Pull(t.Context(), "example.com/web", "latest", "", "")
 			if got != tc.want || (err != nil) != (tc.want == "") {
 				t.Fatal(got, err)
 			}
