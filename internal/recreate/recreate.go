@@ -86,7 +86,11 @@ func Derive(old Container, image Image) ([]byte, error) {
 		return nil, errors.New("cannot stop an auto-remove container safely")
 	}
 	c, d := *old.Config, image.Config
-	c.Env = slices.DeleteFunc(slices.Clone(c.Env), func(s string) bool { return slices.Contains(d.Env, s) })
+	defaults := make(map[string]bool, len(d.Env))
+	for _, v := range d.Env {
+		defaults[v] = true
+	}
+	c.Env = slices.DeleteFunc(slices.Clone(c.Env), func(s string) bool { return defaults[s] })
 	c.Labels = overrides(c.Labels, d.Labels)
 	c.Volumes = overrides(c.Volumes, d.Volumes)
 	c.ExposedPorts = overrides(c.ExposedPorts, d.ExposedPorts)
@@ -140,6 +144,15 @@ func Derive(old Container, image Image) ([]byte, error) {
 }
 
 func preserveVolumes(old Container, host map[string]json.RawMessage) error {
+	volumes := map[string]string{}
+	for _, v := range old.Mounts {
+		if v.Type == "volume" {
+			if v.Name == "" || v.Destination == "" {
+				return errors.New("incomplete volume inspect")
+			}
+			volumes[v.Destination] = v.Name
+		}
+	}
 	covered := map[string]bool{}
 	var binds []string
 	if raw := host["Binds"]; raw != nil {
@@ -147,11 +160,19 @@ func preserveVolumes(old Container, host map[string]json.RawMessage) error {
 			return err
 		}
 	}
-	for _, b := range binds {
-		parts := strings.Split(b, ":")
-		if len(parts) >= 2 {
-			covered[parts[1]] = true
+	for i, b := range binds {
+		first, rest, split := strings.Cut(b, ":")
+		if source := volumes[first]; source != "" && (!split || !strings.HasPrefix(rest, "/")) {
+			// A destination alone, optionally with modes, allocates a fresh volume.
+			binds[i] = source + ":" + b
+			covered[first] = true
+		} else if split {
+			dest, _, _ := strings.Cut(rest, ":")
+			covered[dest] = true
 		}
+	}
+	if len(binds) > 0 {
+		host["Binds"], _ = json.Marshal(binds)
 	}
 	var mounts []json.RawMessage
 	if raw := host["Mounts"]; raw != nil {
@@ -165,12 +186,7 @@ func preserveVolumes(old Container, host map[string]json.RawMessage) error {
 			return err
 		}
 		if m.Type == "volume" && m.Source == "" {
-			var source string
-			for _, v := range old.Mounts {
-				if v.Type == "volume" && v.Destination == m.Target {
-					source = v.Name
-				}
-			}
+			source := volumes[m.Target]
 			if source == "" {
 				return errors.New("missing source for anonymous mount")
 			}
@@ -180,7 +196,6 @@ func preserveVolumes(old Container, host map[string]json.RawMessage) error {
 			}
 			opts["Source"], _ = json.Marshal(source)
 			mounts[i], _ = json.Marshal(opts)
-			host["Mounts"], _ = json.Marshal(mounts)
 		}
 		covered[m.Target] = true
 	}
@@ -188,26 +203,14 @@ func preserveVolumes(old Container, host map[string]json.RawMessage) error {
 		if v.Type != "volume" || covered[v.Destination] {
 			continue
 		}
-		if v.Name == "" || v.Destination == "" {
-			return errors.New("incomplete volume inspect")
-		}
-		// A bare destination in Binds requests a fresh anonymous volume.
-		if slices.Contains(binds, v.Destination) {
-			binds = slices.DeleteFunc(binds, func(b string) bool { return b == v.Destination })
-			host["Binds"], _ = json.Marshal(binds)
-		}
-		raw, err := json.Marshal(struct {
+		raw, _ := json.Marshal(struct {
 			Type, Source, Target string
 			ReadOnly             bool
 		}{"volume", v.Name, v.Destination, !v.RW})
-		if err != nil {
-			return err
-		}
 		mounts = append(mounts, raw)
-		host["Mounts"], err = json.Marshal(mounts)
-		if err != nil {
-			return err
-		}
+	}
+	if len(mounts) > 0 {
+		host["Mounts"], _ = json.Marshal(mounts)
 	}
 	return nil
 }

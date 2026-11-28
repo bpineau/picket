@@ -34,6 +34,7 @@ var imagePart = regexp.MustCompile(`^(?:[a-zA-Z0-9][a-zA-Z0-9_.:@-]*|\[[a-fA-F0-
 // Status is an unsuccessful HTTP response. Its body may contain secrets.
 type Status int
 
+// Error reports only the status code from the daemon.
 func (s Status) Error() string { return fmt.Sprintf("Docker HTTP %d", s) }
 
 // Client talks only to the daemon at its configured socket.

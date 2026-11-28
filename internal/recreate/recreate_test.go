@@ -79,3 +79,27 @@ func TestAnonymousMountOptionsAndAutoRemoval(t *testing.T) {
 		t.Fatal("cannot roll back auto-removal")
 	}
 }
+
+func TestAnonymousBindModes(t *testing.T) {
+	var old Container
+	err := json.Unmarshal([]byte(`{"Config":{"Image":"web"},"HostConfig":{"Binds":["/data:ro","/cache"]},"Mounts":[{"Type":"volume","Name":"saved","Destination":"/data"},{"Type":"volume","Name":"cache","Destination":"/cache"}]}`), &old)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := Derive(old, Image{Config: &Config{}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out struct {
+		HostConfig struct {
+			Binds  []string
+			Mounts []json.RawMessage
+		}
+	}
+	if err = json.Unmarshal(b, &out); err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(out.HostConfig.Binds, []string{"saved:/data:ro", "cache:/cache"}) || len(out.HostConfig.Mounts) != 0 {
+		t.Fatal(string(b))
+	}
+}
