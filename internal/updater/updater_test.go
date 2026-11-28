@@ -915,3 +915,13 @@ func TestFailedSelfRollbackStopsOtherUpdates(t *testing.T) {
 		t.Fatal(code, f.logs.String())
 	}
 }
+
+func TestMalformedImageIsOmittedFromErrors(t *testing.T) {
+	f := setup(t)
+	f.u.ready = true
+	body := strings.Replace(f.container(oldID, "web", true, ""), f.ref, "https://example.com/image?token=SECRET", 1)
+	f.calls = []call{get("/containers/json", "[]"), get("/containers/web/json", body)}
+	if code := f.u.Run(nil, nil); code != 1 || !strings.Contains(f.logs.String(), "invalid image reference") || strings.Contains(f.logs.String(), "SECRET") {
+		t.Fatal(code, f.logs.String())
+	}
+}

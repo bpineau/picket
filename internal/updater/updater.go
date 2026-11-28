@@ -334,6 +334,10 @@ func (u *Updater) check(ctx context.Context, name string) (string, bool, error) 
 		return "", false, errors.New("no container has exactly this name")
 	}
 	image := c.Config.Image
+	ref, err := registry.Parse(image)
+	if err != nil {
+		return "", false, err
+	}
 	if run, ok := u.unconfirmed[name]; ok {
 		switch {
 		case run != runOf(c):
@@ -342,10 +346,7 @@ func (u *Updater) check(ctx context.Context, name string) (string, bool, error) 
 			return image, false, errLateStop
 		}
 	}
-	ref, err := registry.Parse(image)
-	if err != nil {
-		return image, false, err
-	}
+
 	switch {
 	case ref.Digest != "", localImageID(image, c.Image):
 		u.note(name, "pinned", image)

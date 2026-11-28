@@ -94,7 +94,8 @@ never appear in the log. Network errors name their cause (DNS failure,
 timeout, certificate rejection) without the URL, which can carry a signed
 query. Docker errors report the HTTP status and recognized causes such as
 `toomanyrequests` and `no space left on device`. Free-form daemon messages
-can contain credentials and are omitted.
+can contain credentials and are omitted. A malformed image reference is
+reported with an empty `image` field.
 
 ## Operation and recovery
 
@@ -305,7 +306,8 @@ It restricts socket families, file opens (never creating, truncating or
 appending) and clone flags. Opening an existing file for writing stays
 allowed: runc reopens its exec fifo for writing after installing the
 profile, so a read-only rule stops the container from starting. The
-read-only root filesystem is what keeps picket from writing files. A separate
+read-only root filesystem protects files on that filesystem. Each additional
+mount has its own write permissions. A separate
 clone3 rule returns ENOSYS for runtime fallback. The read-only filesystem,
 socket permissions and the published syscall list are complementary controls.
 
