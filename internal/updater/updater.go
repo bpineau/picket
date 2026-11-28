@@ -1,5 +1,8 @@
-// Package updater processes the operator's names sequentially. All destructive
-// calls use inspected IDs. Recovery names are reserved for a single transaction.
+// Package updater runs picket's cycle over the operator's containers, one at
+// a time. Every mutation names a container by the full ID it inspected, never
+// by a name the daemon would resolve again. A name ending in -picket-old is the
+// recovery copy of a replacement in progress; outside one, picket only reports
+// it, except for the predecessor of its own self-update.
 package updater
 
 import (
@@ -19,120 +22,108 @@ import (
 	"github.com/bpineau/picket/internal/registry"
 )
 
-// Options contains the operator's selection, delays and run mode.
+const recoverySuffix = "-picket-old"
+
+// Options is the operator's configuration of an Updater.
 type Options struct {
-	Names                           []string
-	Config, SelfID                  string
-	Interval, HealthTimeout, Settle time.Duration
-	Once, DryRun                    bool
+	Names           []string // containers to watch, in processing order
+	CredentialsFile string   // Docker config.json path; empty for anonymous pulls
+	SelfID          string   // own container ID; read from mountinfo when empty
+	Interval        time.Duration
+	HealthTimeout   time.Duration
+	Settle          time.Duration
+	Once            bool // run one cycle and return
+	DryRun          bool // report available updates, change nothing
 }
 
+// block is a digest whose replacement failed. It is not attempted again until
+// the tag moves to another digest or the operator sends SIGHUP, since each
+// attempt stops a healthy container.
 type block struct {
 	digest string
 	since  time.Time
 	err    error
 }
-type cleanup struct{ old, oldImage, newID string }
 
-// Updater owns transient state for the lifetime of one process.
+// cleanup is what remains to delete after a successful replacement.
+type cleanup struct{ oldID, oldImage, newID string }
+
+// Updater holds the state of one picket process. It is not safe for
+// concurrent use.
 type Updater struct {
 	Options
-	docker         *dockerapi.Client
-	registry       *registry.Client
-	log            *slog.Logger
-	ready          bool
-	term           <-chan os.Signal
-	stopping       bool
-	failed, pinned map[string]bool
-	blocked        map[string]block
-	pending        map[string]cleanup
+	docker   *dockerapi.Client
+	registry *registry.Client
+	log      *slog.Logger
+	term     <-chan os.Signal
+	ready    bool // the startup checks passed
+	stopping bool // TERM arrived during a self-update handover
+
+	failing map[string]bool   // containers whose last check failed
+	noted   map[string]string // passive state already logged: pinned or stopped
+	blocked map[string]block
+	pending map[string]cleanup
 }
 
-// New constructs an updater without contacting the registry or daemon.
+// New returns an Updater. It contacts neither the daemon nor a registry.
 func New(o Options, d *dockerapi.Client, r *registry.Client, l *slog.Logger) *Updater {
-	return &Updater{Options: o, docker: d, registry: r, log: l, failed: map[string]bool{}, pinned: map[string]bool{}, blocked: map[string]block{}, pending: map[string]cleanup{}}
-}
-
-var mountID = regexp.MustCompile(`/containers/([a-f0-9]{64})/`)
-
-// SelfID finds Docker's container ID in bind mount roots, including userns-remap.
-func SelfID(r io.Reader) (string, error) {
-	const limit = 4 << 20
-	b, err := io.ReadAll(io.LimitReader(r, limit+1))
-	if err != nil || len(b) > limit {
-		return "", errors.New("cannot read mountinfo")
-	}
-	for line := range strings.SplitSeq(string(b), "\n") {
-		f := strings.Fields(line)
-		if len(f) > 4 && (f[4] == "/etc/hostname" || f[4] == "/etc/resolv.conf" || f[4] == "/etc/hosts") {
-			if m := mountID.FindStringSubmatch(f[3]); m != nil {
-				return m[1], nil
-			}
-		}
-	}
-	return "", nil
-}
-
-func (u *Updater) report(name, image string, err error) {
-	if err != nil {
-		u.failed[name] = true
-		u.log.Error("error", "container", name, "image", image, "error", err)
-	} else if u.failed[name] {
-		delete(u.failed, name)
-		u.log.Info("error cleared", "container", name)
+	return &Updater{
+		Options:  o,
+		docker:   d,
+		registry: r,
+		log:      l,
+		failing:  map[string]bool{},
+		noted:    map[string]string{},
+		blocked:  map[string]block{},
+		pending:  map[string]cleanup{},
 	}
 }
 
-// Run starts immediately. Termination is observed between transactions;
-// a HUP received during one schedules an immediate cycle and unblocks digests.
+// Run executes a cycle at once, then one per Interval, or at once on SIGHUP,
+// which also lifts every block. TERM is honoured between containers; a
+// replacement in progress finishes or rolls back first. Run returns the
+// process exit status.
 func (u *Updater) Run(term, hup <-chan os.Signal) int {
 	u.term = term
 	for {
-		n, updates, failures := 0, 0, 0
-		ctx := context.Background()
+		checked, updated, failed := 0, 0, 0
 		if !u.ready {
-			err := u.prepare(ctx)
+			err := u.prepare(context.Background())
 			u.report("", "", err)
+			if errors.Is(err, credentials.ErrHelper) {
+				// A configuration error: retrying cannot fix it.
+				u.summary(0, 0, 1)
+				return 2
+			}
+			u.ready = err == nil
 			if err != nil {
-				failures++
-				if errors.Is(err, credentials.ErrHelper) {
-					u.summary(n, updates, failures)
-					return 2
-				}
-			} else {
-				u.ready = true
+				failed++
 			}
 		}
-
 		if u.ready {
 			for _, name := range u.Names {
-				select {
-				case <-term:
+				if u.stopping || received(term) {
 					u.stopping = true
-				default:
-				}
-				if u.stopping {
 					break
 				}
-				image, changed, err := u.check(ctx, name)
-				n++
+				image, changed, err := u.check(context.Background(), name)
+				checked++
 				if changed {
-					updates++
+					updated++
 				}
 				if err != nil {
-					failures++
+					failed++
 				}
 				u.report(name, image, err)
 			}
 		}
-		u.summary(n, updates, failures)
-		if u.stopping {
+		u.summary(checked, updated, failed)
+		switch {
+		case u.stopping:
 			return 0
-		}
-		if u.Once {
-			if failures != 0 {
-				return 1
-			}
+		case u.Once && failed > 0:
+			return 1
+		case u.Once:
 			return 0
 		}
 		select {
@@ -145,41 +136,126 @@ func (u *Updater) Run(term, hup <-chan os.Signal) int {
 	}
 }
 
-func (u *Updater) summary(n, updated, failed int) {
-	u.log.Info("cycle", "checked", n, "updated", updated, "failed", failed, "next", time.Now().Add(u.Interval))
+// received reports whether a signal is waiting on c, without blocking.
+func received(c <-chan os.Signal) bool {
+	select {
+	case <-c:
+		return true
+	default:
+		return false
+	}
 }
 
+func (u *Updater) summary(checked, updated, failed int) {
+	u.log.Info("cycle", "checked", checked, "updated", updated, "failed", failed, "next", time.Now().Add(u.Interval))
+}
+
+// report logs err, or that the previous error of name went away.
+func (u *Updater) report(name, image string, err error) {
+	switch {
+	case err != nil:
+		u.failing[name] = true
+		u.log.Error("error", "container", name, "image", image, "error", err)
+	case u.failing[name]:
+		delete(u.failing, name)
+		u.log.Info("error cleared", "container", name)
+	}
+}
+
+// note logs a passive state once, when the container enters it.
+func (u *Updater) note(name, state, image string) {
+	if u.noted[name] != state {
+		u.noted[name] = state
+		u.log.Info(state, "container", name, "image", image)
+	}
+}
+
+// prepare runs the startup checks, and completes a self-update when this
+// process is the successor of one.
 func (u *Updater) prepare(ctx context.Context) error {
-	if u.SelfID == "" {
-		if f, e := os.Open("/proc/self/mountinfo"); e == nil {
-			id, err := SelfID(f)
-			f.Close()
-			if err != nil {
-				return err
-			}
-			u.SelfID = id
-		}
-		if _, err := os.Stat("/.dockerenv"); err == nil && u.SelfID == "" {
-			return errors.New("cannot identify own Docker container")
-		}
+	if err := u.findSelf(); err != nil {
+		return err
 	}
 	if err := u.docker.Check(ctx); err != nil {
 		return err
 	}
-	// Reject a known helper before changing any watched container.
+	if err := u.rejectHelpers(ctx); err != nil {
+		return err
+	}
+	return u.completeSelfUpdate(ctx)
+}
+
+// findSelf sets SelfID when picket runs in a container. A container whose ID
+// cannot be found is an error: picket could otherwise stop itself while
+// updating its own container.
+func (u *Updater) findSelf() error {
+	if u.SelfID != "" {
+		return nil
+	}
+	if f, err := os.Open("/proc/self/mountinfo"); err == nil {
+		id, err := ContainerID(f)
+		f.Close()
+		if err != nil {
+			return err
+		}
+		u.SelfID = id
+	}
+	if _, err := os.Stat("/.dockerenv"); err == nil && u.SelfID == "" {
+		return errors.New("cannot identify own Docker container")
+	}
+	return nil
+}
+
+var mountID = regexp.MustCompile(`/containers/([a-f0-9]{64})/`)
+
+// ContainerID returns the ID of the container whose mountinfo r is, read from
+// the source of the files Docker bind-mounts into every container. The path
+// prefix varies (userns-remap adds one), so only its tail is matched. It
+// returns "" outside a Docker container.
+func ContainerID(r io.Reader) (string, error) {
+	const limit = 4 << 20
+	b, err := io.ReadAll(io.LimitReader(r, limit+1))
+	if err != nil || len(b) > limit {
+		return "", errors.New("cannot read mountinfo")
+	}
+	for line := range strings.SplitSeq(string(b), "\n") {
+		// Fields: mount ID, parent ID, major:minor, root, mount point, ...
+		f := strings.Fields(line)
+		if len(f) < 5 {
+			continue
+		}
+		switch f[4] {
+		case "/etc/hostname", "/etc/resolv.conf", "/etc/hosts":
+			if m := mountID.FindStringSubmatch(f[3]); m != nil {
+				return m[1], nil
+			}
+		}
+	}
+	return "", nil
+}
+
+// rejectHelpers fails if a watched registry delegates its credentials to a
+// helper program, before any container is touched.
+func (u *Updater) rejectHelpers(ctx context.Context) error {
 	for _, name := range u.Names {
 		c, err := u.docker.Inspect(ctx, name)
 		if err != nil {
+			continue // reported by the cycle
+		}
+		ref, err := registry.Parse(c.Config.Image)
+		if err != nil || ref.Digest != "" {
 			continue
 		}
-		r, err := registry.Parse(c.Config.Image)
-		if err != nil || r.Digest != "" {
-			continue
-		}
-		if _, err = credentials.Lookup(u.Config, r.Host); errors.Is(err, credentials.ErrHelper) {
+		if _, err := credentials.Lookup(u.CredentialsFile, ref.Host); errors.Is(err, credentials.ErrHelper) {
 			return fmt.Errorf("%s: %w", name, err)
 		}
 	}
+	return nil
+}
+
+// completeSelfUpdate removes the predecessor when this process is the
+// successor of a self-update (see takeover).
+func (u *Updater) completeSelfUpdate(ctx context.Context) error {
 	if u.SelfID == "" {
 		return nil
 	}
@@ -188,76 +264,64 @@ func (u *Updater) prepare(ctx context.Context) error {
 		return err
 	}
 	for _, name := range u.Names {
-		if self.Name == "/"+name+"-picket-old" {
-			u.log.Warn("leftover", "container", name+"-picket-old", "action", "inspect manually")
+		if self.Name == "/"+name+recoverySuffix {
+			u.log.Warn("leftover", "container", name+recoverySuffix, "action", "inspect manually")
 			return errors.New("predecessor restarted under its recovery name")
 		}
 		if self.Name != "/"+name {
 			continue
 		}
-		ids, err := u.docker.Leftovers(ctx, name+"-picket-old")
-		if err != nil {
+		ids, err := u.docker.Leftovers(ctx, name+recoverySuffix)
+		if err != nil || len(ids) == 0 || u.DryRun {
 			return err
-		}
-		if len(ids) == 0 || u.DryRun {
-			return nil
 		}
 		return u.takeover(ctx, name, self, ids[0])
 	}
 	return nil
 }
 
+// check brings one container up to date. It returns the container's image
+// reference, for the log, and whether the container was replaced.
 func (u *Updater) check(ctx context.Context, name string) (string, bool, error) {
-	if p, ok := u.pending[name]; ok {
-		if err := u.clean(ctx, name, &p); err != nil {
-			u.pending[name] = p
-			return "", false, err
-		}
-		delete(u.pending, name)
-	}
-	ids, err := u.docker.Leftovers(ctx, name+"-picket-old")
-	if err != nil {
+	if err := u.finishCleanup(ctx, name); err != nil {
 		return "", false, err
 	}
-	if len(ids) > 0 {
-		u.log.Warn("leftover", "container", name+"-picket-old", "action", "inspect manually")
-		if b, ok := u.blocked[name]; ok {
-			u.logBlock(name, "", b)
-		}
-		return "", false, errors.New("recovery container requires operator attention")
+	if err := u.refuseLeftover(ctx, name); err != nil {
+		return "", false, err
 	}
 	c, err := u.docker.Inspect(ctx, name)
 	if err != nil {
 		return "", false, err
 	}
 	if c.Name != "/"+name {
-		return "", false, errors.New("watched name changed during inspect")
+		// The daemon also resolves ID prefixes: only an exact name is watched.
+		return "", false, errors.New("no container has exactly this name")
 	}
 	image := c.Config.Image
 	ref, err := registry.Parse(image)
 	if err != nil {
-		return "", false, err
+		return image, false, err
 	}
-	if ref.Digest != "" {
-		if !u.pinned[name] {
-			u.log.Info("pinned", "container", name, "image", image)
-			u.pinned[name] = true
-		}
+	switch {
+	case ref.Digest != "":
+		u.note(name, "pinned", image)
 		return image, false, nil
-	}
-	delete(u.pinned, name)
-	if !c.State.Running {
+	case !c.State.Running:
+		u.note(name, "stopped", image)
 		if b, ok := u.blocked[name]; ok {
+			// A failed rollback can leave it stopped: keep saying so.
 			u.logBlock(name, image, b)
 			return image, false, b.err
 		}
 		return image, false, nil
 	}
+	delete(u.noted, name)
+
 	old, err := u.docker.Image(ctx, c.Image)
 	if err != nil {
 		return image, false, err
 	}
-	login, err := credentials.Lookup(u.Config, ref.Host)
+	login, err := credentials.Lookup(u.CredentialsFile, ref.Host)
 	if err != nil {
 		return image, false, err
 	}
@@ -265,51 +329,89 @@ func (u *Updater) check(ctx context.Context, name string) (string, bool, error) 
 	if err != nil {
 		return image, false, err
 	}
-	if err = u.blockedDigest(name, image, remote.Digest); err != nil {
-		return image, false, err
-	}
 	if registry.ContainsDigest(old.RepoDigests, remote.Digest) {
 		delete(u.blocked, name)
 		return image, false, nil
+	}
+	if err := u.checkBlocked(name, image, remote.Digest); err != nil {
+		return image, false, err
 	}
 	from := ref.LocalDigest(old.RepoDigests)
 	u.log.Info("update available", "container", name, "image", image, "from", from, "to", remote.Digest)
 	if u.DryRun {
 		return image, false, nil
 	}
-	err = u.docker.Pull(ctx, ref.Repository(), ref.Tag, remote.PullAuth(ref.Host))
-	if err != nil {
+
+	if err := u.docker.Pull(ctx, ref.Repository(), ref.Tag, remote.PullAuth(ref.Host)); err != nil {
 		return image, false, err
 	}
 	fresh, err := u.docker.Image(ctx, image)
 	if err != nil {
 		return image, false, err
 	}
-	to := ref.LocalDigest(fresh.RepoDigests)
-	if to == "" {
-		return image, false, errors.New("pulled image has no digest for repository")
-	}
-	if fresh.ID == old.ID && registry.ContainsDigest(old.RepoDigests, to) {
+	if fresh.ID == old.ID {
+		// The tag now names another manifest of the same image, as when a
+		// multi-platform index changes for another platform only.
+		delete(u.blocked, name)
 		return image, false, nil
 	}
-	if err = u.blockedDigest(name, image, to); err != nil {
-		return image, false, err
+	to := remote.Digest
+	if !registry.ContainsDigest(fresh.RepoDigests, to) {
+		// The tag moved again during the pull: deploy what was pulled.
+		if to = ref.LocalDigest(fresh.RepoDigests); to == "" {
+			return image, false, errors.New("pulled image has no digest for its repository")
+		}
+		if err := u.checkBlocked(name, image, to); err != nil {
+			return image, false, err
+		}
 	}
 	delete(u.blocked, name)
 	body, err := recreate.Derive(c, old)
 	if err != nil {
 		return image, false, err
 	}
-	return u.replace(ctx, name, c, fresh, body, from, to)
+	changed, err := u.replace(ctx, name, c, fresh, body, from, to)
+	return image, changed, err
+}
+
+// finishCleanup retries the deletions left over by an earlier replacement.
+func (u *Updater) finishCleanup(ctx context.Context, name string) error {
+	p, ok := u.pending[name]
+	if !ok {
+		return nil
+	}
+	if err := u.clean(ctx, name, &p); err != nil {
+		u.pending[name] = p
+		return err
+	}
+	delete(u.pending, name)
+	return nil
+}
+
+// refuseLeftover fails while a recovery copy of name exists: an interrupted
+// replacement that only the operator can settle.
+func (u *Updater) refuseLeftover(ctx context.Context, name string) error {
+	ids, err := u.docker.Leftovers(ctx, name+recoverySuffix)
+	if err != nil || len(ids) == 0 {
+		return err
+	}
+	u.log.Warn("leftover", "container", name+recoverySuffix, "action", "inspect manually")
+	if b, ok := u.blocked[name]; ok {
+		u.logBlock(name, "", b)
+	}
+	return errors.New("recovery container requires operator attention")
+}
+
+// checkBlocked fails, and says so, when digest is the one blocked for name.
+func (u *Updater) checkBlocked(name, image, digest string) error {
+	b, ok := u.blocked[name]
+	if !ok || b.digest != digest {
+		return nil
+	}
+	u.logBlock(name, image, b)
+	return b.err
 }
 
 func (u *Updater) logBlock(name, image string, b block) {
 	u.log.Warn("blocked", "container", name, "image", image, "to", b.digest, "since", b.since, "error", b.err)
-}
-func (u *Updater) blockedDigest(name, image, d string) error {
-	if b, ok := u.blocked[name]; ok && b.digest == d {
-		u.logBlock(name, image, b)
-		return b.err
-	}
-	return nil
 }

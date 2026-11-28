@@ -144,7 +144,17 @@ func (f *fixture) pull() []call {
 }
 
 func TestTransactions(t *testing.T) {
-	for _, failure := range []string{"", "pull", "stop", "lost stop reply", "rename", "lost rename reply", "create", "start", "health", "restore name", "restart old", "remove replacement", "self start", "self exits", "wrong image", "dry run"} {
+	failures := []string{
+		"", // success
+		"pull",
+		"stop", "lost stop reply",
+		"rename", "lost rename reply",
+		"create", "wrong image", "start", "health",
+		"restore name", "restart old", "remove replacement",
+		"self start", "self exits",
+		"dry run",
+	}
+	for _, failure := range failures {
 		t.Run(failure, func(t *testing.T) {
 			f := setup(t)
 			self := strings.HasPrefix(failure, "self")
@@ -184,7 +194,7 @@ func TestTransactions(t *testing.T) {
 				}
 				pull := f.pull()
 				if failure == "pull" {
-					pull[0].body = `{"error":"private detail"}`
+					pull[0].body = `{"error":"manifest unknown"}`
 					script = append(script, pull[0])
 					return
 				}
@@ -193,10 +203,8 @@ func TestTransactions(t *testing.T) {
 					c := post("/containers/" + oldID + "/stop")
 					if failure == "stop" || failure == "lost stop reply" {
 						c.status = 500
-						script = append(script, c, get("/containers/"+oldID+"/json", f.container(oldID, "web", failure == "stop", "")))
-						if failure == "lost stop reply" {
-							script = append(script, post("/containers/"+oldID+"/start"))
-						}
+						// Whether or not it stopped, the old container is started again.
+						script = append(script, c, post("/containers/"+oldID+"/start"))
 						return
 					}
 					script = append(script, c)
@@ -247,11 +255,19 @@ func TestTransactions(t *testing.T) {
 				}
 				if failure == "health" {
 					f.u.HealthTimeout = 250 * time.Millisecond
-					script = append(script, get("/containers/"+newID+"/json", f.container(newID, "web", true, "starting")))
+					// One inspect at start, one at the deadline.
+					starting := get("/containers/"+newID+"/json", f.container(newID, "web", true, "starting"))
+					script = append(script, starting, starting)
 					rollback(true, true)
 					return
 				}
-				script = append(script, get("/containers/"+newID+"/json", f.container(newID, "web", true, "healthy")), get("/containers/web/json", f.container(newID, "web", true, "healthy")), remove(oldID, false), call{"DELETE /images/" + oldImage, "", 409})
+				healthy := f.container(newID, "web", true, "healthy")
+				script = append(script,
+					get("/containers/"+newID+"/json", healthy), // verify
+					get("/containers/web/json", healthy),       // cleanup check
+					remove(oldID, false),
+					call{"DELETE /images/" + oldImage, "", 409}, // shared: kept
+				)
 			}
 			build()
 			f.calls = script
@@ -260,8 +276,14 @@ func TestTransactions(t *testing.T) {
 			if wantErr != (err != nil) || changed != (failure == "") {
 				t.Fatal(changed, err)
 			}
-			if strings.Contains(f.logs.String(), "private detail") {
-				t.Fatal("disclosed daemon error")
+			if failure == "pull" && !strings.Contains(err.Error(), "manifest unknown") {
+				t.Fatal("daemon pull error not kept:", err)
+			}
+			if failure == "stop" && !strings.Contains(f.logs.String(), "restored=true") {
+				t.Fatal("stop failure not rolled back:", f.logs.String())
+			}
+			if failure == "restart old" && !strings.Contains(f.logs.String(), "restored=false") {
+				t.Fatal("failed restart reported as restored:", f.logs.String())
 			}
 			if _, ok := f.u.blocked["web"]; ok {
 				f.calls = append(f.calls, f.initial()...)
@@ -326,7 +348,7 @@ type onWrite func([]byte) (int, error)
 func (w onWrite) Write(b []byte) (int, error) { return w(b) }
 
 func TestMountInfo(t *testing.T) {
-	id, err := SelfID(strings.NewReader("31 25 8:1 /docker/100.100/containers/" + oldID + "/hostname /etc/hostname rw - ext4 /dev/root rw"))
+	id, err := ContainerID(strings.NewReader("31 25 8:1 /docker/100.100/containers/" + oldID + "/hostname /etc/hostname rw - ext4 /dev/root rw"))
 	if err != nil || id != oldID {
 		t.Fatal(id, err)
 	}
@@ -410,5 +432,39 @@ func TestHealthCanRecoverBeforeDeadline(t *testing.T) {
 	cfg := &recreate.Config{Healthcheck: &recreate.Healthcheck{Test: []string{"CMD", "check"}}}
 	if err := f.u.prove(t.Context(), newID, cfg); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestSameImageUnderANewDigestIsNotReplaced(t *testing.T) {
+	f := setup(t)
+	pull := f.pull()[:2]
+	// The new manifest resolves to the image already running.
+	pull[1].body = f.image(oldImage, nextDigest)
+	f.calls = append(f.initial(), pull...)
+	if _, changed, err := f.u.check(t.Context(), "web"); err != nil || changed {
+		t.Fatal(changed, err)
+	}
+}
+
+func TestAlreadyRunningDigestLiftsItsBlock(t *testing.T) {
+	f := setup(t)
+	f.u.blocked["web"] = block{nextDigest, time.Now(), fmt.Errorf("failure")}
+	f.calls = f.initial()
+	f.calls[2].body = f.image(oldImage, nextDigest) // deployed by hand meanwhile
+	if _, _, err := f.u.check(t.Context(), "web"); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := f.u.blocked["web"]; ok {
+		t.Fatal("block kept for a digest already running")
+	}
+}
+
+func TestExitedReplacementFailsAtOnce(t *testing.T) {
+	f := setup(t)
+	f.u.HealthTimeout = time.Hour
+	f.calls = []call{get("/containers/"+newID+"/json", f.container(newID, "web", false, "starting"))}
+	cfg := &recreate.Config{Healthcheck: &recreate.Healthcheck{Test: []string{"CMD", "check"}}}
+	if err := f.u.prove(t.Context(), newID, cfg); err == nil {
+		t.Fatal("waited for an exited container")
 	}
 }

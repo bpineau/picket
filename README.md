@@ -85,10 +85,13 @@ message could quote the container's environment.
 ## Operation and recovery
 
 picket checks at startup, then sleeps for the interval after each cycle.
-It skips stopped containers and reports digest pins once. For a running
-container it compares the remote manifest digest with the local image's
-RepoDigests. If they differ, it pulls and deploys the digest actually
-received. A locally built image may have no previous manifest digest.
+It skips stopped containers and digest pins, and reports each once when the
+container enters that state. For a running container it compares the remote
+manifest digest with the local image's RepoDigests. If they differ, it pulls
+and deploys the digest actually received; if the pull yields the image
+already running (a multi-platform index that changed for another platform
+only), nothing is replaced. A locally built image may have no previous
+manifest digest.
 
 The old container is stopped with its configured signal and timeout, then
 renamed with the suffix `-picket-old`. Its replacement must become healthy
@@ -98,8 +101,8 @@ refused. After verification picket removes the previous container and asks
 Docker to remove its image. Shared images stay in use.
 
 On failure, picket removes its failed replacement, restores the old name and
-restarts the original container. Inspect the error field for any failure of
-the recovery steps themselves. A failed digest is blocked in process memory.
+restarts the original container; `restored=false` and the error field report
+any failure of those recovery steps themselves. A failed digest is blocked in process memory.
 A new digest or `docker kill -s HUP picket` permits another attempt. TERM
 allows an active replacement to finish. Set the stop grace period above the
 health timeout, allowing time for the pull, stop and rollback as well.
@@ -124,9 +127,10 @@ time, level and msg, these keys are stable:
 | start | version, containers, interval, api_version |
 | pinned | container, image |
 | update available | container, image, from, to |
+| stopped | container, image |
 | recreate | container, step |
 | updated | container, image, from, to, revision, duration |
-| rolled back | container, image, to, step, error |
+| rolled back | container, image, to, step, restored, error |
 | blocked | container, image, to, since, error |
 | error | container, image, error |
 | error cleared | container |
@@ -134,6 +138,7 @@ time, level and msg, these keys are stable:
 | cycle | checked, updated, failed, next |
 
 `from` and `to` are manifest digests. An unknown previous digest is empty.
+`step` is one of `stop`, `rename`, `create`, `start` and `verify`.
 `revision` is the new image's OCI source revision when present. Each cycle
 has a summary, including failures and idle cycles. Persistent failures and
 blocked digests are reported again. For example:
@@ -235,8 +240,9 @@ It restricts socket families, file open flags and clone flags. A separate
 clone3 rule returns ENOSYS for runtime fallback. The read-only filesystem,
 socket permissions and the published syscall list are complementary controls.
 
-If stopping or renaming returns an ambiguous error, picket inspects the old
-ID before attempting recovery. If Docker refuses to remove a failed
+If stopping fails, the old container is started again whether or not it
+stopped. If renaming returns an error, picket inspects the old ID to learn
+whether the rename happened before undoing it. If Docker refuses to remove a failed
 replacement, picket retains the old container for manual recovery, so two
 processes cannot write its volumes together. A predecessor restarted under
 its recovery name also waits for manual recovery. On explicit TERM during

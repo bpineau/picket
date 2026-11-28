@@ -10,7 +10,7 @@ func TestOptions(t *testing.T) {
 	env := map[string]string{"PICKET_CONTAINERS": "web", "PICKET_INTERVAL": "1h"}
 	get := func(k string) (string, bool) { v, ok := env[k]; return v, ok }
 	o, err := parse([]string{"--interval", "1s"}, get, io.Discard)
-	if err != nil || o.interval != time.Second || o.names[0] != "web" {
+	if err != nil || o.interval != time.Second || o.containers[0] != "web" {
 		t.Fatal(o, err)
 	}
 	for _, args := range [][]string{{"--containers", "a,a"}, {"--containers", "x/stop"}, {"--containers", "web-picket-old"}, {"--docker-host", "tcp://example.com"}, {"--settle", "0s"}, {"extra"}} {

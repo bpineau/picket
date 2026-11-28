@@ -1,4 +1,5 @@
-// Command picket updates the Docker containers named by the operator.
+// Command picket keeps the Docker containers named by the operator on the
+// newest image behind their tag. See README.md.
 package main
 
 import (
@@ -23,96 +24,131 @@ import (
 	"github.com/bpineau/picket/internal/updater"
 )
 
+// version is set at build time with -ldflags "-X main.version=...".
 var version = "dev"
+
 var containerName = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_.-]*$`)
 
 type options struct {
-	names                    []string
-	socket, config, realms   string
-	interval, health, settle time.Duration
-	once, dry                bool
+	containers      []string
+	socket          string // path of the Docker Unix socket
+	credentialsFile string
+	realms          string // extra registry=realm pairs allowed to receive credentials
+	interval        time.Duration
+	healthTimeout   time.Duration
+	settle          time.Duration
+	once            bool
+	dryRun          bool
 }
 
+// parse reads the flags in args and, for each flag not given there, the
+// PICKET_* environment variable of the same name.
 func parse(args []string, getenv func(string) (string, bool), out io.Writer) (options, error) {
 	var o options
-	var names, host string
+	var containers, dockerHost string
 	f := flag.NewFlagSet("picket", flag.ContinueOnError)
 	f.SetOutput(out)
-	f.StringVar(&names, "containers", "", "comma-separated container names (required)")
+	f.StringVar(&containers, "containers", "", "comma-separated container names (required)")
 	f.DurationVar(&o.interval, "interval", 5*time.Minute, "time between cycles")
-	f.StringVar(&host, "docker-host", "unix:///var/run/docker.sock", "Docker Unix socket URL")
-	f.StringVar(&o.config, "docker-config", "", "Docker config.json path")
+	f.StringVar(&dockerHost, "docker-host", "unix:///var/run/docker.sock", "Docker Unix socket URL")
+	f.StringVar(&o.credentialsFile, "docker-config", "", "Docker config.json path")
 	f.StringVar(&o.realms, "auth-realm-host", "", "comma-separated registry=realm host pairs")
-	f.DurationVar(&o.health, "health-timeout", 2*time.Minute, "maximum wait for healthy state")
+	f.DurationVar(&o.healthTimeout, "health-timeout", 2*time.Minute, "maximum wait for healthy state")
 	f.DurationVar(&o.settle, "settle", 10*time.Second, "observation time without a healthcheck")
 	f.BoolVar(&o.once, "once", false, "exit after one cycle")
-	f.BoolVar(&o.dry, "dry-run", false, "report available updates without making changes")
+	f.BoolVar(&o.dryRun, "dry-run", false, "report available updates without making changes")
 	if err := f.Parse(args); err != nil {
 		return o, err
-	}
-	var envErr error
-	explicit := map[string]bool{}
-	f.Visit(func(v *flag.Flag) { explicit[v.Name] = true })
-	f.VisitAll(func(v *flag.Flag) {
-		if explicit[v.Name] {
-			return
-		}
-		key := "PICKET_" + strings.ToUpper(strings.ReplaceAll(v.Name, "-", "_"))
-		if s, ok := getenv(key); ok {
-			if err := f.Set(v.Name, s); err != nil {
-				envErr = fmt.Errorf("invalid %s", key)
-			}
-		}
-	})
-	if envErr != nil {
-		return o, envErr
 	}
 	if f.NArg() != 0 {
 		return o, errors.New("unexpected positional arguments")
 	}
-	u, err := url.Parse(host)
-	if err != nil || u.Scheme != "unix" || u.Host != "" || u.User != nil || !strings.HasPrefix(u.Path, "/") || u.RawQuery != "" || u.Fragment != "" {
+	if err := fromEnvironment(f, getenv); err != nil {
+		return o, err
+	}
+
+	u, err := url.Parse(dockerHost)
+	if err != nil || u.Scheme != "unix" || u.Host != "" || u.User != nil ||
+		!strings.HasPrefix(u.Path, "/") || u.RawQuery != "" || u.Fragment != "" {
 		return o, errors.New("docker-host requires an absolute Unix socket URL")
 	}
 	o.socket = u.Path
-	if o.interval <= 0 || o.health <= 0 || o.settle <= 0 {
+	if o.interval <= 0 || o.healthTimeout <= 0 || o.settle <= 0 {
 		return o, errors.New("durations must be positive")
 	}
-	for name := range strings.SplitSeq(names, ",") {
-		if !containerName.MatchString(name) || strings.HasSuffix(name, "-picket-old") || slices.Contains(o.names, name) {
-			return o, errors.New("invalid, reserved or duplicate container name")
+	for name := range strings.SplitSeq(containers, ",") {
+		switch {
+		case !containerName.MatchString(name):
+			return o, fmt.Errorf("invalid container name %q", name)
+		case strings.HasSuffix(name, "-picket-old"):
+			return o, fmt.Errorf("container name %q uses the reserved suffix -picket-old", name)
+		case slices.Contains(o.containers, name):
+			return o, fmt.Errorf("container %q is listed twice", name)
 		}
-		o.names = append(o.names, name)
+		o.containers = append(o.containers, name)
 	}
 	return o, nil
 }
 
+// fromEnvironment sets every flag not given on the command line from its
+// PICKET_* variable: --health-timeout reads PICKET_HEALTH_TIMEOUT.
+func fromEnvironment(f *flag.FlagSet, getenv func(string) (string, bool)) error {
+	given := map[string]bool{}
+	f.Visit(func(fl *flag.Flag) { given[fl.Name] = true })
+	var err error
+	f.VisitAll(func(fl *flag.Flag) {
+		key := "PICKET_" + strings.ToUpper(strings.ReplaceAll(fl.Name, "-", "_"))
+		value, ok := getenv(key)
+		if given[fl.Name] || !ok || err != nil {
+			return
+		}
+		if f.Set(fl.Name, value) != nil {
+			err = fmt.Errorf("invalid %s", key)
+		}
+	})
+	return err
+}
+
 func main() { os.Exit(run()) }
+
 func run() int {
 	log := slog.New(slog.NewTextHandler(os.Stdout, nil))
+	fail := func(err error) int {
+		log.Error("error", "container", "", "image", "", "error", err)
+		return 2
+	}
 	o, err := parse(os.Args[1:], os.LookupEnv, os.Stderr)
 	if errors.Is(err, flag.ErrHelp) {
 		return 0
 	}
 	if err != nil {
-		log.Error("error", "container", "", "image", "", "error", err)
-		return 2
+		return fail(err)
 	}
 	realms, err := credentials.ParseRealms(o.realms)
-	if err == nil {
-		err = credentials.Validate(o.config)
-	}
 	if err != nil {
-		log.Error("error", "container", "", "image", "", "error", err)
-		return 2
+		return fail(err)
 	}
+	if err := credentials.Validate(o.credentialsFile); err != nil {
+		return fail(err)
+	}
+
 	term := make(chan os.Signal, 1)
 	hup := make(chan os.Signal, 1)
 	signal.Notify(term, syscall.SIGTERM, os.Interrupt)
 	signal.Notify(hup, syscall.SIGHUP)
 	defer signal.Stop(term)
 	defer signal.Stop(hup)
-	log.Info("start", "version", version, "containers", strings.Join(o.names, ","), "interval", o.interval, "api_version", dockerapi.Version)
-	u := updater.New(updater.Options{Names: o.names, Config: o.config, Interval: o.interval, HealthTimeout: o.health, Settle: o.settle, Once: o.once, DryRun: o.dry}, dockerapi.New(o.socket), registry.New(roots.Pool(), realms), log)
+
+	log.Info("start", "version", version, "containers", strings.Join(o.containers, ","),
+		"interval", o.interval, "api_version", dockerapi.Version)
+	u := updater.New(updater.Options{
+		Names:           o.containers,
+		CredentialsFile: o.credentialsFile,
+		Interval:        o.interval,
+		HealthTimeout:   o.healthTimeout,
+		Settle:          o.settle,
+		Once:            o.once,
+		DryRun:          o.dryRun,
+	}, dockerapi.New(o.socket), registry.New(roots.Pool(), realms), log)
 	return u.Run(term, hup)
 }
