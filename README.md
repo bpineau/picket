@@ -88,10 +88,11 @@ picket checks at startup, then sleeps for the interval after each cycle.
 It skips stopped containers and digest pins, and reports each once when the
 container enters that state. For a running container it compares the remote
 manifest digest with the local image's RepoDigests. If they differ, it pulls
-and deploys the digest actually received; if the pull yields the image
-already running (a multi-platform index that changed for another platform
-only), nothing is replaced. A locally built image may have no previous
-manifest digest.
+the tag and reads the manifest digest from Docker's pull progress. Before
+stopping the container it checks that the tagged image has that digest and
+that the digest is not blocked. A missing or conflicting digest fails the
+check. If the pulled image is already running, picket skips the replacement.
+A locally built image may have no previous manifest digest.
 
 The old container is stopped with its configured signal and timeout, then
 renamed with the suffix `-picket-old`. Its replacement must become healthy
@@ -115,6 +116,7 @@ mountinfo, verifies its health and removes the running predecessor before
 processing any watched container. While a live successor can still complete
 handover, the predecessor waits. Self-update requires both containers to be
 able to run briefly together (for example, without a shared fixed host port).
+The successor must be able to identify a single digest for its own repository.
 Pin picket by digest to review and deploy each new version manually.
 
 ## Log contract

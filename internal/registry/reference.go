@@ -78,15 +78,19 @@ func (r Reference) Repository() string {
 	return r.Host + "/" + r.Repo
 }
 
-// LocalDigest returns a validated digest for this repository in a local image.
+// LocalDigest returns the sole digest for this repository, or "" if unknown.
 func (r Reference) LocalDigest(entries []string) string {
+	var found string
 	for _, s := range entries {
 		v, err := Parse(s)
 		if err == nil && v.Host == r.Host && v.Repo == r.Repo && v.Digest != "" {
-			return v.Digest
+			if found != "" && found != v.Digest {
+				return ""
+			}
+			found = v.Digest
 		}
 	}
-	return ""
+	return found
 }
 
 // ContainsDigest compares immutable manifest identities across local aliases.

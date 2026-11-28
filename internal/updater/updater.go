@@ -342,12 +342,16 @@ func (u *Updater) check(ctx context.Context, name string) (string, bool, error) 
 		return image, false, nil
 	}
 
-	if err := u.docker.Pull(ctx, ref.Repository(), ref.Tag, remote.PullAuth(ref.Host)); err != nil {
+	to, err := u.docker.Pull(ctx, ref.Repository(), ref.Tag, remote.PullAuth(ref.Host))
+	if err != nil {
 		return image, false, err
 	}
 	fresh, err := u.docker.Image(ctx, image)
 	if err != nil {
 		return image, false, err
+	}
+	if !registry.ContainsDigest(fresh.RepoDigests, to) {
+		return image, false, errors.New("tag no longer identifies the pulled manifest")
 	}
 	if fresh.ID == old.ID {
 		// The tag now names another manifest of the same image, as when a
@@ -355,15 +359,13 @@ func (u *Updater) check(ctx context.Context, name string) (string, bool, error) 
 		delete(u.blocked, name)
 		return image, false, nil
 	}
-	to := remote.Digest
-	if !registry.ContainsDigest(fresh.RepoDigests, to) {
-		// The tag moved again during the pull: deploy what was pulled.
-		if to = ref.LocalDigest(fresh.RepoDigests); to == "" {
-			return image, false, errors.New("pulled image has no digest for its repository")
-		}
-		if err := u.checkBlocked(name, image, to); err != nil {
-			return image, false, err
-		}
+	if err := u.checkBlocked(name, image, to); err != nil {
+		return image, false, err
+	}
+	// The successor has no copy of the pull stream. It must be able to
+	// identify the same digest from its own image before removing us.
+	if c.ID == u.SelfID && ref.LocalDigest(fresh.RepoDigests) != to {
+		return image, false, errors.New("cannot identify a unique successor digest")
 	}
 	delete(u.blocked, name)
 	body, err := recreate.Derive(c, old)

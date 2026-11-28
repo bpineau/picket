@@ -274,7 +274,7 @@ func (u *Updater) takeover(ctx context.Context, name string, self recreate.Conta
 	}
 	to := ref.LocalDigest(fresh.RepoDigests)
 	if to == "" {
-		return errors.New("successor image has no digest for its repository")
+		return errors.New("cannot identify a unique successor digest")
 	}
 	if err := u.prove(ctx, self.ID, self.Config); err != nil {
 		return err

@@ -86,7 +86,7 @@ func TestErrorsKeepTheDaemonMessage(t *testing.T) {
 	}
 
 	c = daemon(t, 200, `{"status":"Pulling"}`+"\n"+`{"error":"manifest unknown","errorDetail":{"message":"manifest unknown"}}`)
-	if err := c.Pull(t.Context(), "example.com/web", "latest", ""); err == nil || !strings.Contains(err.Error(), "manifest unknown") {
+	if _, err := c.Pull(t.Context(), "example.com/web", "latest", ""); err == nil || !strings.Contains(err.Error(), "manifest unknown") {
 		t.Fatal(err)
 	}
 }
@@ -102,5 +102,25 @@ func TestShorten(t *testing.T) {
 	got := shorten(long)
 	if len(got) > maxMessage+3 || !strings.HasSuffix(got, "...") || !strings.HasPrefix(long, strings.TrimSuffix(got, "...")) {
 		t.Fatal(len(got))
+	}
+}
+
+func TestPullRequiresAConsistentDigest(t *testing.T) {
+	a := "sha256:" + strings.Repeat("a", 64)
+	b := "sha256:" + strings.Repeat("b", 64)
+	progress := func(d string) string { return fmt.Sprintf(`{"status":"Digest: %s"}`+"\n", d) }
+	for _, tc := range []struct{ name, stream, want string }{
+		{"complete", progress(a) + `{"status":"up to date"}`, a},
+		{"missing", `{"status":"done"}`, ""},
+		{"malformed", progress("bad"), ""},
+		{"conflicting", progress(a) + progress(b), ""},
+		{"late error", progress(a) + `{"error":"manifest unknown"}`, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := daemon(t, 200, tc.stream).Pull(t.Context(), "example.com/web", "latest", "")
+			if got != tc.want || (err != nil) != (tc.want == "") {
+				t.Fatal(got, err)
+			}
+		})
 	}
 }

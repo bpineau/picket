@@ -27,6 +27,7 @@ var oldID = strings.Repeat("a", 64)
 var newID = strings.Repeat("b", 64)
 var oldImage = "sha256:" + strings.Repeat("c", 64)
 var newImage = "sha256:" + strings.Repeat("d", 64)
+var movedDigest = "sha256:" + strings.Repeat("1", 64)
 var prevDigest = "sha256:" + strings.Repeat("e", 64)
 var nextDigest = "sha256:" + strings.Repeat("f", 64)
 
@@ -127,8 +128,13 @@ func (f *fixture) container(id, name string, running bool, health string) string
 	return string(b)
 }
 
-func (f *fixture) image(id, d string) string {
-	return fmt.Sprintf(`{"Id":%q,"RepoDigests":[%q],"Config":{"Labels":{"org.opencontainers.image.revision":"sample"}}}`, id, f.ref+"@"+d)
+func (f *fixture) image(id string, digests ...string) string {
+	var refs []string
+	for _, d := range digests {
+		refs = append(refs, f.ref+"@"+d)
+	}
+	b, _ := json.Marshal(refs)
+	return fmt.Sprintf(`{"Id":%q,"RepoDigests":%s,"Config":{"Labels":{"org.opencontainers.image.revision":"sample"}}}`, id, b)
 }
 func (f *fixture) initial() []call {
 	return []call{
@@ -138,7 +144,7 @@ func (f *fixture) initial() []call {
 }
 func (f *fixture) pull() []call {
 	return []call{
-		{"POST /images/create?fromImage=" + strings.ReplaceAll(strings.ReplaceAll(f.ref, ":", "%3A"), "/", "%2F") + "&tag=latest", `{"status":"done"}`, 200},
+		{"POST /images/create?fromImage=" + strings.ReplaceAll(strings.ReplaceAll(f.ref, ":", "%3A"), "/", "%2F") + "&tag=latest", `{"status":"Digest: ` + nextDigest + `"}`, 200},
 		get("/images/"+f.ref+"/json", f.image(newImage, nextDigest)), get("/containers/"+oldID+"/json", f.container(oldID, "web", true, "")),
 	}
 }
@@ -146,6 +152,7 @@ func (f *fixture) pull() []call {
 func TestTransactions(t *testing.T) {
 	failures := []string{
 		"", // success
+		"tag moved",
 		"pull",
 		"stop", "lost stop reply",
 		"rename", "lost rename reply",
@@ -193,6 +200,10 @@ func TestTransactions(t *testing.T) {
 					return
 				}
 				pull := f.pull()
+				if failure == "tag moved" {
+					pull[0].body = `{"status":"Digest: ` + movedDigest + `"}`
+					pull[1].body = f.image(newImage, nextDigest, movedDigest)
+				}
 				if failure == "pull" {
 					pull[0].body = `{"error":"manifest unknown"}`
 					script = append(script, pull[0])
@@ -272,9 +283,13 @@ func TestTransactions(t *testing.T) {
 			build()
 			f.calls = script
 			_, changed, err := f.u.check(t.Context(), "web")
-			wantErr := failure != "" && failure != "dry run"
-			if wantErr != (err != nil) || changed != (failure == "") {
+			wantChange := failure == "" || failure == "tag moved"
+			wantErr := !wantChange && failure != "dry run"
+			if wantErr != (err != nil) || changed != wantChange {
 				t.Fatal(changed, err)
+			}
+			if failure == "tag moved" && !strings.Contains(f.logs.String(), "msg=updated container=web image="+f.ref+" from="+prevDigest+" to="+movedDigest) {
+				t.Fatal(f.logs.String())
 			}
 			if failure == "pull" && !strings.Contains(err.Error(), "manifest unknown") {
 				t.Fatal("daemon pull error not kept:", err)
@@ -466,5 +481,38 @@ func TestExitedReplacementFailsAtOnce(t *testing.T) {
 	cfg := &recreate.Config{Healthcheck: &recreate.Healthcheck{Test: []string{"CMD", "check"}}}
 	if err := f.u.prove(t.Context(), newID, cfg); err == nil {
 		t.Fatal("waited for an exited container")
+	}
+}
+
+func TestPulledDigestBeforeReplacement(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		digests       []string
+		blocked, self bool
+		want          string
+	}{
+		{"tag moved to blocked digest", []string{nextDigest, movedDigest}, true, false, "previous failure"},
+		{"tag changed after pull", []string{nextDigest}, false, false, "tag no longer identifies"},
+		{"ambiguous successor", []string{movedDigest, nextDigest}, false, true, "unique successor digest"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := setup(t)
+			if tc.self {
+				f.u.SelfID = oldID
+			}
+			if tc.blocked {
+				f.u.blocked["web"] = block{movedDigest, time.Now(), fmt.Errorf("previous failure")}
+			}
+			pull := f.pull()[:2]
+			pull[0].body = `{"status":"Digest: ` + movedDigest + `"}`
+			pull[1].body = f.image(newImage, tc.digests...)
+			f.calls = append(f.initial(), pull...)
+			if _, changed, err := f.u.check(t.Context(), "web"); changed || err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatal(changed, err)
+			}
+			if tc.blocked && f.u.blocked["web"].digest != movedDigest {
+				t.Fatal("lost block")
+			}
+		})
 	}
 }

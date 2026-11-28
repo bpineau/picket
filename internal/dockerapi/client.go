@@ -270,30 +270,35 @@ func (c *Client) Image(ctx context.Context, ref string) (recreate.Image, error) 
 	return o, nil
 }
 
-// Pull asks the daemon to pull repo:tag and drains its progress stream. The
-// daemon answers 200 at once and reports a failure inside the stream, so
-// every line is decoded.
-func (c *Client) Pull(ctx context.Context, repo, tag, auth string) error {
+// Pull returns the manifest digest reported by the daemon for repo:tag.
+// The daemon can report an error after answering 200, so read to the end.
+func (c *Client) Pull(ctx context.Context, repo, tag, auth string) (string, error) {
 	query := url.Values{"fromImage": {repo}, "tag": {tag}}
 	r, err := c.request(ctx, "POST", "/images/create", query, nil, auth)
 	if err != nil {
-		return err
+		return "", err
 	}
 	defer r.Close()
 	limited := &io.LimitedReader{R: r, N: maxPull + 1}
 	lines := bufio.NewScanner(limited)
 	lines.Buffer(make([]byte, 4096), 1<<20)
+	var pulled string
 	var failure error
-	empty := true
 	for lines.Scan() {
 		var msg struct {
+			Status      string
 			Error       string
 			ErrorDetail *struct{ Message string }
 		}
 		if err := json.Unmarshal(lines.Bytes(), &msg); err != nil {
-			return errors.New("pull: invalid progress message")
+			return "", errors.New("pull: invalid progress message")
 		}
-		empty = false
+		if d, ok := strings.CutPrefix(msg.Status, "Digest: "); ok {
+			if !imageID.MatchString(d) || (pulled != "" && pulled != d) {
+				return "", errors.New("pull: invalid or conflicting manifest digest")
+			}
+			pulled = d
+		}
 		if msg.ErrorDetail != nil && msg.Error == "" {
 			msg.Error = msg.ErrorDetail.Message
 		}
@@ -302,12 +307,18 @@ func (c *Client) Pull(ctx context.Context, repo, tag, auth string) error {
 		}
 	}
 	if err := lines.Err(); err != nil {
-		return fmt.Errorf("pull: %w", err)
+		return "", fmt.Errorf("pull: %w", err)
 	}
-	if empty || limited.N == 0 {
-		return errors.New("pull: empty or oversized progress stream")
+	if limited.N == 0 {
+		return "", errors.New("pull: oversized progress stream")
 	}
-	return failure
+	if failure != nil {
+		return "", failure
+	}
+	if pulled == "" {
+		return "", errors.New("pull: missing manifest digest")
+	}
+	return pulled, nil
 }
 
 // Stop stops a container with the signal and timeout configured on it.
