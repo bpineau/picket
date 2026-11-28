@@ -44,3 +44,7 @@ gofmt -l .                      # must be silent
 go vet ./...
 go test -race -timeout 120s ./...
 ```
+
+## Package map
+
+- `internal/recreate` derives the create payload from daemon inspect data.

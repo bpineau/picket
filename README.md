@@ -28,3 +28,13 @@ Command-line flags take precedence.
 | --settle | 10s | Observation period without a healthcheck |
 | --once | false | Run one cycle, exit 1 on failure |
 | --dry-run | false | Only inspect and report |
+
+## Container settings
+
+Recreation keeps the host configuration, including resource limits, port
+bindings and security options. It subtracts matching old image defaults
+from the container configuration so a changed command, environment, label
+or healthcheck can take effect. An explicit value identical to the old
+default is indistinguishable from an inherited value. Compose labels,
+volume data, network aliases and static IP settings follow the container.
+Docker assigns fresh endpoint IDs and dynamic addresses.
