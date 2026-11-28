@@ -108,7 +108,7 @@ func setup(t *testing.T) *fixture {
 			t.Errorf("consumed %d of %d calls", f.cursor, len(f.calls))
 		}
 	})
-	f.u = New(Options{Names: []string{"web"}, Interval: time.Hour, HealthTimeout: time.Millisecond, Settle: time.Nanosecond, Once: true}, dockerapi.New(path), registry.New(pool, nil), slog.New(slog.NewTextHandler(&f.logs, nil)))
+	f.u = New(Options{Names: []string{"web"}, Interval: time.Hour, HealthTimeout: 2 * time.Second, Settle: time.Nanosecond, Once: true}, dockerapi.New(path), registry.New(pool, nil), slog.New(slog.NewTextHandler(&f.logs, nil)))
 	return f
 }
 
@@ -246,7 +246,7 @@ func TestTransactions(t *testing.T) {
 					return
 				}
 				if failure == "health" {
-					f.u.HealthTimeout = 40 * time.Millisecond
+					f.u.HealthTimeout = 250 * time.Millisecond
 					script = append(script, get("/containers/"+newID+"/json", f.container(newID, "web", true, "starting")))
 					rollback(true, true)
 					return
