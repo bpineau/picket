@@ -80,10 +80,9 @@ anonymously. Pulls through Docker receive only the scoped bearer token
 obtained by picket. Credentials, tokens, URLs and registry response bodies
 never appear in the log. Network errors name their cause (DNS failure,
 timeout, certificate rejection) without the URL, which can carry a signed
-query. Docker errors keep the HTTP status and the daemon's message, cut to
-300 bytes, with every URL in it replaced by `<url>`; the message of a refused
-container creation is dropped, since it can quote the container's
-environment.
+query. Docker errors report the HTTP status and recognized causes such as
+`toomanyrequests` and `no space left on device`. Free-form daemon messages
+can contain credentials and are omitted.
 
 ## Operation and recovery
 

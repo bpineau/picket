@@ -70,7 +70,7 @@ func daemon(t *testing.T, status int, body string) *Client {
 	return New(path)
 }
 
-func TestErrorsKeepTheDaemonMessage(t *testing.T) {
+func TestErrorsKeepRecognizedDaemonReasons(t *testing.T) {
 	id := strings.Repeat("a", 64)
 	err := daemon(t, 409, `{"message":"cannot stop container: it is restarting"}`).Stop(t.Context(), id)
 	if !errors.Is(err, Status(409)) || !strings.Contains(err.Error(), "it is restarting") {
@@ -84,30 +84,24 @@ func TestErrorsKeepTheDaemonMessage(t *testing.T) {
 	}
 }
 
-func TestErrorsHideURLs(t *testing.T) {
+func TestPullErrorsDiscardUntrustedDetails(t *testing.T) {
 	for _, tc := range []struct {
 		status     int
 		body, want string
 	}{
-		{403, `{"message":"denied: requested access to the resource is denied"}`, "denied: requested access"},
-		{502, `{"message":"download failed https://example.com/blob?sig=SECRET"}`, "download failed <url>"},
-		{200, `{"error":"Get \"https://example.com/v2/web?sig=SECRET\": dial tcp: no such host"}`, "Get \"<url>\": dial tcp: no such host"},
-		{200, `{"errorDetail":{"message":"https://example.com/SECRET"}}`, "pull: <url>"},
+		{403, `{"message":"denied: requested access to the resource is denied"}`, "denied"},
+		{502, `{"message":"download failed https://example.com/blob?sig=SECRET"}`, "HTTP 502"},
+		{200, `{"error":"Get \"https://example.com/v2/web?sig=SECRET\": dial tcp: no such host"}`, "daemon reported a failure"},
+		{200, `{"errorDetail":{"message":"https://example.com/SECRET"}}`, "daemon reported a failure"},
+		{403, `{"message":"denied: SECRET"}`, "denied"},
+		{200, `{"errorDetail":{"message":"registry response SECRET"}}`, "daemon reported a failure"},
+		{200, `{"error":"write /SECRET: no space left on device"}`, "no space left on device"},
 		{200, `{"error":"toomanyrequests: You have reached your pull rate limit"}`, "toomanyrequests"},
 	} {
 		_, err := daemon(t, tc.status, tc.body).Pull(t.Context(), "example.com/web", "latest", "")
 		if err == nil || strings.Contains(err.Error(), "SECRET") || !strings.Contains(err.Error(), tc.want) {
 			t.Error(tc.body, err)
 		}
-	}
-}
-
-func TestLoggableShortens(t *testing.T) {
-	long := strings.Repeat("é", maxMessage) // two bytes each
-	got := loggable(long)
-	kept := strings.TrimSuffix(got, "...")
-	if len(kept) > maxMessage || kept == got || !strings.HasPrefix(long, kept) {
-		t.Fatal(len(got))
 	}
 }
 

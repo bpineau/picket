@@ -19,7 +19,6 @@ import (
 	"strconv"
 	"strings"
 	"time"
-	"unicode/utf8"
 
 	"github.com/bpineau/picket/internal/neterror"
 	"github.com/bpineau/picket/internal/recreate"
@@ -31,7 +30,6 @@ const Version = "1.44"
 const (
 	maxResponse = 8 << 20   // inspect documents and other JSON replies
 	maxPull     = 256 << 20 // the whole progress stream of one pull
-	maxMessage  = 300       // daemon error text kept in an error
 )
 
 var (
@@ -139,7 +137,7 @@ func (c *Client) request(ctx context.Context, method, path string, query url.Val
 		var reply struct{ Message string }
 		decoded := json.NewDecoder(io.LimitReader(resp.Body, 64<<10)).Decode(&reply) == nil
 		if decoded && method+" "+path != "POST /containers/create" {
-			if msg := loggable(reply.Message); msg != "" {
+			if msg := daemonReason(reply.Message); msg != "" {
 				err = fmt.Errorf("%w: %s", err, msg)
 			}
 		}
@@ -148,22 +146,14 @@ func (c *Client) request(ctx context.Context, method, path string, query url.Val
 	return resp.Body, nil
 }
 
-// urlText matches a URL in free text, up to the next space or quote.
-var urlText = regexp.MustCompile(`[a-zA-Z][a-zA-Z0-9+.-]*://[^\s"']*`)
-
-// loggable returns a daemon error message fit for the log: every URL in it is
-// replaced by <url>, since a registry can redirect a pull to a signed URL
-// whose query is a credential, and it is cut to maxMessage bytes. The rest is
-// the daemon's or the registry's own wording, which the structured logger
-// quotes and escapes.
-func loggable(message string) string {
-	s := urlText.ReplaceAllString(message, "<url>")
-	if len(s) <= maxMessage {
-		return s
-	}
-	for i := maxMessage; i > 0; i-- {
-		if utf8.RuneStart(s[i]) {
-			return s[:i] + "..."
+// daemonReason returns only fixed diagnostics. A daemon message may contain
+// a registry response, a token or part of the submitted configuration.
+func daemonReason(message string) string {
+	for part := range strings.SplitSeq(message, ":") {
+		switch reason := strings.TrimSpace(part); reason {
+		case "denied", "unauthorized", "manifest unknown", "toomanyrequests",
+			"no space left on device", "it is restarting":
+			return reason
 		}
 	}
 	return ""
@@ -306,7 +296,7 @@ func (c *Client) Pull(ctx context.Context, repo, tag, auth string) (string, erro
 		}
 		if msg.Error != "" || msg.ErrorDetail != nil {
 			failure = errors.New("pull: daemon reported a failure")
-			if text := loggable(msg.Error); text != "" {
+			if text := daemonReason(msg.Error); text != "" {
 				failure = fmt.Errorf("pull: %s", text)
 			}
 		}
