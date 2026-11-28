@@ -54,3 +54,8 @@ Only ping and version are unversioned. The complete method and path list is:
 
 A socket proxy can restrict paths. Container creation alone still grants
 host-root authority. Audit the client and the update logic before deployment.
+
+Registry TLS uses the Mozilla CA bundle published by curl. The source date
+and verified SHA-256 are beside the embedded PEM in `internal/roots`.
+Changes to the trust store require a rebuild. Host roots and private CAs
+are outside the supported deployment model.
