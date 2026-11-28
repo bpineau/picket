@@ -51,7 +51,10 @@ type containerRun struct{ id, startedAt string }
 func runOf(c recreate.Container) containerRun { return containerRun{c.ID, c.State.StartedAt} }
 
 // cleanup is what remains to delete after a successful replacement.
-type cleanup struct{ oldID, oldImage, newID string }
+type cleanup struct {
+	oldID, oldImage string
+	proven          containerRun
+}
 
 // Updater holds the state of one picket process. It is not safe for
 // concurrent use.
@@ -274,6 +277,9 @@ func (u *Updater) completeSelfUpdate(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	if self.ID != u.SelfID {
+		return errors.New("inspect returned another container for self")
+	}
 	for _, name := range u.Names {
 		if self.Name == "/"+name+recoverySuffix {
 			u.log.Warn("leftover", "container", name+recoverySuffix, "action", "inspect manually")
@@ -349,6 +355,8 @@ func (u *Updater) check(ctx context.Context, name string) (string, bool, error) 
 			return image, false, b.err
 		}
 		return image, false, nil
+	case !c.Active():
+		return image, false, errors.New("watched container is paused or restarting")
 	}
 	delete(u.noted, name)
 
@@ -421,7 +429,13 @@ func (u *Updater) finishCleanup(ctx context.Context, name string) error {
 		return nil
 	}
 	if err := u.clean(ctx, name, &p); err != nil {
-		u.pending[name] = p
+		if errors.Is(err, errReplacementChanged) {
+			// Leave the recovery copy to the operator. Once it is removed,
+			// the ordinary leftover check lets updates resume.
+			delete(u.pending, name)
+		} else {
+			u.pending[name] = p
+		}
 		return err
 	}
 	delete(u.pending, name)

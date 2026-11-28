@@ -98,22 +98,26 @@ digest, or a local image ID such as `docker run 30ecbe150909` records), and
 reports each once when the container enters that state. For a running container it compares the remote
 manifest digest with the local image's RepoDigests. If they differ, it pulls
 the tag, for the platform of the image it runs, and reads the manifest
-digest from Docker's pull progress. Before
-stopping the container it checks that the tagged image has that digest and
+digest from Docker's pull progress. Before stopping the container it checks that the tagged image has that digest and
 the original platform, and that the digest is not blocked. If Docker resolves
 the tag to another platform, picket leaves the container running. It requests
-the original platform again when creating the replacement. A missing or conflicting digest fails the
-check. If the pulled image is already running, picket skips the replacement.
+the original platform again when creating the replacement. A missing or
+conflicting digest fails the check. If the pulled image is already running, picket skips the replacement.
 A locally built image may have no previous manifest digest.
 
 The replacement is derived from a last inspect of the old container, made
-after the pull, so a change made meanwhile is kept. The old container is
-stopped with its configured signal and timeout, then renamed with the suffix
+after the pull, so a change made meanwhile is kept. A restart, rename or
+pause during the pull cancels the replacement. A paused or restarting target
+is left alone and reported. The old container is stopped with its configured
+signal and timeout, then renamed with the suffix
 `-picket-old`. Its replacement must become healthy or, without a
 healthcheck, stay active (running, neither paused nor restarting) in the same
 run through the settle period. Health polling reserves time for a final
-inspect before the deadline. An auto-remove container cannot retain a rollback copy and is
-refused. After verification picket removes the previous container and asks
+inspect before the deadline. An auto-remove container cannot retain a
+rollback copy and is refused. Before removing the recovery copy, picket checks that
+the same run still holds the watched name and is active and, if applicable, healthy. A
+changed run or name leaves the recovery copy for manual inspection.
+After verification picket removes the previous container and asks
 Docker to remove its image. A conflict leaves the image in place and logs
 `image kept` with reason `Docker HTTP 409`. Another container or additional
 tags can both cause this conflict.
@@ -131,8 +135,10 @@ cycle and leaves recovery to the operator. For self-update, the predecessor
 keeps running while renamed. The successor identifies itself from Linux
 mountinfo, verifies its health and removes the running predecessor before
 processing any watched container. While a live successor can still complete
-handover, the predecessor waits. Self-update requires both containers to be
-able to run briefly together (for example, without a shared fixed host port).
+handover, the predecessor waits, including after a lost start reply. During
+rollback Docker may remove a stopped successor. If it is still running,
+Docker refuses the removal and picket reports the need for manual recovery.
+Self-update requires both containers to be able to run briefly together (for example, without a shared fixed host port).
 The successor must be able to identify a single digest for its own repository.
 Pin picket by digest to review and deploy each new version manually.
 

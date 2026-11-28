@@ -173,7 +173,7 @@ func TestTransactions(t *testing.T) {
 		"pull",
 		"stop", "lost stop reply", "stopped by another client",
 		"rename", "lost rename reply", "rename unknown", "third name",
-		"create", "wrong image", "start", "health",
+		"create", "original ID", "wrong image", "start", "health",
 		"restore name", "restart old", "remove replacement",
 		"self start", "self exits",
 		"dry run",
@@ -188,7 +188,7 @@ func TestTransactions(t *testing.T) {
 			script := f.initial()
 			rollback := func(created, renamed bool) {
 				if created {
-					c := remove(newID, true)
+					c := remove(newID, !self)
 					if failure == "remove replacement" {
 						c.status = 500
 						script = append(script, c)
@@ -275,6 +275,12 @@ func TestTransactions(t *testing.T) {
 				}
 				script = append(script, c)
 				create := call{"POST /containers/create?name=web&platform=linux%2Farm64", fmt.Sprintf(`{"Id":%q}`, newID), 201}
+				if failure == "original ID" {
+					create.body = fmt.Sprintf(`{"Id":%q}`, oldID)
+					script = append(script, create)
+					rollback(false, true)
+					return
+				}
 				if failure == "create" || failure == "restore name" || failure == "restart old" {
 					create.status = 500
 					script = append(script, create)
@@ -298,7 +304,8 @@ func TestTransactions(t *testing.T) {
 					c.status = 500
 					script = append(script, c)
 					if self {
-						// Is the successor running despite the error? Here, no.
+						// Inspection can fail before the successor is observed stopped.
+						script = append(script, call{"GET /containers/" + newID + "/json", "", 500})
 						script = append(script, get("/containers/"+newID+"/json", f.container(newID, "web", false, "")))
 					}
 					rollback(true, true)
@@ -319,7 +326,8 @@ func TestTransactions(t *testing.T) {
 				}
 				healthy := f.container(newID, "web", true, "healthy")
 				script = append(script,
-					get("/containers/"+newID+"/json", healthy), // verify
+					get("/containers/"+newID+"/json", healthy), // first active observation
+					get("/containers/"+newID+"/json", healthy), // end of settle period
 					get("/containers/web/json", healthy),       // cleanup check
 					remove(oldID, false),
 					call{"DELETE /images/" + oldImage, "", 409}, // shared: kept
@@ -459,22 +467,35 @@ func TestStopLeavesChangedRunAlone(t *testing.T) {
 }
 
 func TestSuccessor(t *testing.T) {
-	f := setup(t)
-	f.u.SelfID = newID
-	self := f.container(newID, "web", true, "healthy")
-	f.calls = []call{get("/_ping", "OK"), get("/version", `{"ApiVersion":"1.52","MinAPIVersion":"1.44"}`),
-		get("/containers/web/json", self), get("/containers/"+newID+"/json", self),
-		get("/containers/json", fmt.Sprintf(`[{"Id":%q,"Names":["/web-picket-old"]}]`, oldID)),
-		get("/containers/"+oldID+"/json", f.container(oldID, "web-picket-old", true, "")),
-		get("/images/"+oldImage+"/json", f.image(oldImage, prevDigest)), get("/images/"+newImage+"/json", f.image(newImage, nextDigest)),
-		get("/containers/"+newID+"/json", self),
-		get("/containers/"+oldID+"/json", f.container(oldID, "web-picket-old", true, "")), // recheck
-		remove(oldID, true), {"DELETE /images/" + oldImage, "", 200}}
-	if err := f.u.prepare(t.Context()); err != nil {
-		t.Fatal(err)
-	}
-	if !strings.Contains(f.logs.String(), "msg=updated") {
-		t.Fatal(f.logs.String())
+	for _, change := range []string{"none", "predecessor restarted", "successor renamed"} {
+		t.Run(change, func(t *testing.T) {
+			f := setup(t)
+			f.u.SelfID = newID
+			self := f.container(newID, "web", true, "healthy")
+			old := f.container(oldID, "web-picket-old", true, "")
+			f.calls = []call{
+				get("/_ping", "OK"), get("/version", `{"ApiVersion":"1.52","MinAPIVersion":"1.44"}`),
+				get("/containers/web/json", self), get("/containers/"+newID+"/json", self),
+				get("/containers/json", fmt.Sprintf(`[{"Id":%q,"Names":["/web-picket-old"]}]`, oldID)),
+				get("/containers/"+oldID+"/json", old),
+				get("/images/"+oldImage+"/json", f.image(oldImage, prevDigest)), get("/images/"+newImage+"/json", f.image(newImage, nextDigest)),
+				get("/containers/"+newID+"/json", self),
+			}
+			if change == "predecessor restarted" {
+				old = strings.Replace(old, `"Running":true`, `"StartedAt":"another run","Running":true`, 1)
+			}
+			f.calls = append(f.calls, get("/containers/"+oldID+"/json", old))
+			switch change {
+			case "none":
+				f.calls = append(f.calls, get("/containers/web/json", self), remove(oldID, true), call{"DELETE /images/" + oldImage, "", 200})
+			case "successor renamed":
+				f.calls = append(f.calls, call{"GET /containers/web/json", "", 404})
+			}
+			err := f.u.prepare(t.Context())
+			if (err == nil) != (change == "none") || strings.Contains(f.logs.String(), "msg=updated") != (err == nil) {
+				t.Fatal(err, f.logs.String())
+			}
+		})
 	}
 }
 
@@ -578,7 +599,11 @@ func TestTermDuringHandover(t *testing.T) {
 	f.u.term = term
 	f.u.Settle = time.Hour
 	f.u.HealthTimeout = time.Second
-	f.calls = []call{get("/containers/"+newID+"/json", f.container(newID, "web", true, "healthy"))}
+	f.calls = []call{
+		{"GET /containers/" + newID + "/json", "", 500},
+		get("/containers/"+newID+"/json", f.container(newID, "web", true, "healthy")),
+		get("/containers/"+newID+"/json", f.container(newID, "web", true, "healthy")),
+	}
 	config := &recreate.Config{Healthcheck: &recreate.Healthcheck{Test: []string{"CMD", "check"}}}
 	if err := f.u.awaitTakeover(t.Context(), "web", f.ref, newID, config); err != nil || !f.u.stopping {
 		t.Fatal(err)
@@ -594,7 +619,7 @@ func TestHealthCanRecoverBeforeDeadline(t *testing.T) {
 		f.calls = append(f.calls, get("/containers/"+newID+"/json", c))
 	}
 	cfg := &recreate.Config{Healthcheck: &recreate.Healthcheck{Test: []string{"CMD", "check"}}}
-	if err := f.u.prove(t.Context(), newID, cfg); err != nil {
+	if _, err := f.u.prove(t.Context(), newID, cfg); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -628,7 +653,7 @@ func TestExitedReplacementFailsAtOnce(t *testing.T) {
 	f.u.HealthTimeout = time.Hour
 	f.calls = []call{get("/containers/"+newID+"/json", f.container(newID, "web", false, "starting"))}
 	cfg := &recreate.Config{Healthcheck: &recreate.Healthcheck{Test: []string{"CMD", "check"}}}
-	if err := f.u.prove(t.Context(), newID, cfg); err == nil {
+	if _, err := f.u.prove(t.Context(), newID, cfg); err == nil {
 		t.Fatal("waited for an exited container")
 	}
 }
@@ -673,7 +698,7 @@ func TestShortHealthWindowAllowsAnotherProbe(t *testing.T) {
 		f.calls = append(f.calls, get("/containers/"+newID+"/json", f.container(newID, "web", true, status)))
 	}
 	cfg := &recreate.Config{Healthcheck: &recreate.Healthcheck{Test: []string{"CMD", "check"}}}
-	if err := f.u.prove(t.Context(), newID, cfg); err != nil {
+	if _, err := f.u.prove(t.Context(), newID, cfg); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -684,7 +709,7 @@ func TestLateHealthReportDoesNotCount(t *testing.T) {
 	f.delay.Store(int64(300 * time.Millisecond)) // every reply
 	f.calls = []call{get("/containers/"+newID+"/json", f.container(newID, "web", true, "healthy"))}
 	cfg := &recreate.Config{Healthcheck: &recreate.Healthcheck{Test: []string{"CMD", "check"}}}
-	if err := f.u.prove(t.Context(), newID, cfg); err == nil {
+	if _, err := f.u.prove(t.Context(), newID, cfg); err == nil {
 		t.Fatal("accepted a health report after the deadline")
 	}
 }
@@ -703,6 +728,7 @@ func TestReplacementKeepsChangesMadeDuringThePull(t *testing.T) {
 		call{"POST /containers/create?name=web&platform=linux%2Farm64", fmt.Sprintf(`{"Id":%q}`, newID), 201},
 		get("/containers/"+newID+"/json", f.container(newID, "web", false, "")),
 		post("/containers/"+newID+"/start"),
+		get("/containers/"+newID+"/json", healthy),
 		get("/containers/"+newID+"/json", healthy),
 		get("/containers/web/json", healthy),
 		remove(oldID, false),
@@ -742,7 +768,7 @@ func TestPausedReplacementIsNotProven(t *testing.T) {
 	f := setup(t)
 	paused := strings.Replace(f.container(newID, "web", true, ""), `"Running":true`, `"Paused":true,"Running":true`, 1)
 	f.calls = []call{get("/containers/"+newID+"/json", paused)}
-	if err := f.u.prove(t.Context(), newID, &recreate.Config{}); err == nil {
+	if _, err := f.u.prove(t.Context(), newID, &recreate.Config{}); err == nil {
 		t.Fatal("a paused replacement passed the proof")
 	}
 }
@@ -754,5 +780,75 @@ func TestPulledPlatformMismatchLeavesContainerRunning(t *testing.T) {
 	f.calls = append(f.initial(), pull...)
 	if _, changed, err := f.u.check(t.Context(), "web"); changed || err == nil || !strings.Contains(err.Error(), "platform") {
 		t.Fatal(changed, err)
+	}
+}
+
+func TestChangedDuringPull(t *testing.T) {
+	for _, state := range []string{`"Paused":true`, `"Restarting":true`, `"StartedAt":"another run"`} {
+		f := setup(t)
+		pull := f.pull()
+		pull[2].body = strings.Replace(pull[2].body, `"Running":true`, `"Running":true,`+state, 1)
+		f.calls = append(f.initial(), pull...)
+		if _, changed, err := f.u.check(t.Context(), "web"); changed || err == nil || !strings.Contains(err.Error(), "changed during pull") {
+			t.Fatal(state, changed, err)
+		}
+	}
+}
+
+func TestKeepRecoveryCopyWhenReplacementChanges(t *testing.T) {
+	for _, state := range []string{"paused", "unhealthy", "new run", "other name"} {
+		t.Run(state, func(t *testing.T) {
+			f := setup(t)
+			body := f.container(newID, "web", true, "healthy")
+			switch state {
+			case "paused":
+				body = strings.Replace(body, `"Running":true`, `"Paused":true,"Running":true`, 1)
+			case "unhealthy":
+				body = strings.Replace(body, `"healthy"`, `"unhealthy"`, 1)
+			case "new run":
+				body = strings.Replace(body, `"Running":true`, `"StartedAt":"another run","Running":true`, 1)
+			case "other name":
+				body = f.container(newID, "other", true, "healthy")
+			}
+			f.u.pending["web"] = cleanup{oldID: oldID, oldImage: oldImage, proven: containerRun{id: newID}}
+			f.calls = []call{get("/containers/web/json", body)}
+			if err := f.u.finishCleanup(t.Context(), "web"); err == nil {
+				t.Fatal("accepted a changed replacement")
+			}
+			_, pending := f.u.pending["web"]
+			if pending != (state == "paused" || state == "unhealthy") {
+				t.Fatal("unexpected cleanup retry", pending)
+			}
+		})
+	}
+}
+
+func TestSelfStartWithLostReplies(t *testing.T) {
+	f := setup(t)
+	f.u.SelfID = oldID
+	term := make(chan os.Signal, 1)
+	f.u.term = term
+	f.u.log = slog.New(slog.NewTextHandler(onWrite(func(b []byte) (int, error) {
+		if strings.Contains(string(b), "successor has not taken over yet") {
+			select {
+			case term <- syscall.SIGTERM:
+			default:
+			}
+		}
+		return f.logs.Write(b)
+	}), nil))
+	f.u.Interval = time.Nanosecond
+	f.u.Settle = 50 * time.Millisecond
+	f.calls = append(f.initial(), f.pull()...)
+	f.calls = append(f.calls,
+		post("/containers/"+oldID+"/rename?name=web-picket-old"),
+		call{"POST /containers/create?name=web&platform=linux%2Farm64", fmt.Sprintf(`{"Id":%q}`, newID), 201},
+		get("/containers/"+newID+"/json", f.container(newID, "web", false, "starting")),
+		call{"POST /containers/" + newID + "/start", "", 0},
+		call{"GET /containers/" + newID + "/json", "", 500},
+		get("/containers/"+newID+"/json", f.container(newID, "web", true, "healthy")),
+	)
+	if _, _, err := f.u.check(t.Context(), "web"); err != nil || !f.u.stopping {
+		t.Fatal(err)
 	}
 }
