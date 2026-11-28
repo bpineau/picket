@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -48,6 +49,7 @@ type fixture struct {
 	ref    string
 	calls  []call
 	cursor int
+	delay  atomic.Int64 // nanoseconds before each daemon reply
 }
 
 func setup(t *testing.T) *fixture {
@@ -94,6 +96,7 @@ func setup(t *testing.T) *fixture {
 			w.WriteHeader(500)
 			return
 		}
+		time.Sleep(time.Duration(f.delay.Load()))
 		w.WriteHeader(c.status)
 		fmt.Fprint(w, c.body)
 	}))
@@ -154,8 +157,8 @@ func TestTransactions(t *testing.T) {
 		"", // success
 		"tag moved",
 		"pull",
-		"stop", "lost stop reply",
-		"rename", "lost rename reply",
+		"stop", "lost stop reply", "stopped by another client",
+		"rename", "lost rename reply", "rename unknown",
 		"create", "wrong image", "start", "health",
 		"restore name", "restart old", "remove replacement",
 		"self start", "self exits",
@@ -212,13 +215,23 @@ func TestTransactions(t *testing.T) {
 				script = append(script, pull...)
 				if !self {
 					c := post("/containers/" + oldID + "/stop")
-					if failure == "stop" || failure == "lost stop reply" {
+					switch failure {
+					case "stop", "lost stop reply":
+						// The state decides: still running, nothing to undo;
+						// stopped, the reply was lost and the update goes on.
 						c.status = 500
-						// Whether or not it stopped, the old container is started again.
-						script = append(script, c, post("/containers/"+oldID+"/start"))
+						running := failure == "stop"
+						script = append(script, c, get("/containers/"+oldID+"/json", f.container(oldID, "web", running, "")))
+						if running {
+							return
+						}
+					case "stopped by another client":
+						c.status = 304
+						script = append(script, c)
 						return
+					default:
+						script = append(script, c)
 					}
-					script = append(script, c)
 				}
 				c := post("/containers/" + oldID + "/rename?name=web-picket-old")
 				if failure == "rename" || failure == "lost rename reply" {
@@ -229,6 +242,16 @@ func TestTransactions(t *testing.T) {
 					}
 					script = append(script, c, get("/containers/"+oldID+"/json", f.container(oldID, name, false, "")))
 					rollback(false, failure == "lost rename reply")
+					return
+				}
+				if failure == "rename unknown" {
+					// Neither the rename nor the inspect answers: picket renames
+					// back anyway, which fails if the rename never happened.
+					c.status = 500
+					script = append(script, c, call{"GET /containers/" + oldID + "/json", "", 500})
+					back := post("/containers/" + oldID + "/rename?name=web")
+					back.status = 500
+					script = append(script, back, post("/containers/"+oldID+"/start"))
 					return
 				}
 				script = append(script, c)
@@ -266,9 +289,7 @@ func TestTransactions(t *testing.T) {
 				}
 				if failure == "health" {
 					f.u.HealthTimeout = 250 * time.Millisecond
-					// One inspect at start, one at the deadline.
-					starting := get("/containers/"+newID+"/json", f.container(newID, "web", true, "starting"))
-					script = append(script, starting, starting)
+					script = append(script, get("/containers/"+newID+"/json", f.container(newID, "web", true, "starting")))
 					rollback(true, true)
 					return
 				}
@@ -283,7 +304,7 @@ func TestTransactions(t *testing.T) {
 			build()
 			f.calls = script
 			_, changed, err := f.u.check(t.Context(), "web")
-			wantChange := failure == "" || failure == "tag moved"
+			wantChange := failure == "" || failure == "tag moved" || failure == "lost stop reply"
 			wantErr := !wantChange && failure != "dry run"
 			if wantErr != (err != nil) || changed != wantChange {
 				t.Fatal(changed, err)
@@ -294,11 +315,13 @@ func TestTransactions(t *testing.T) {
 			if failure == "pull" && !strings.Contains(err.Error(), "manifest unknown") {
 				t.Fatal("daemon pull error not kept:", err)
 			}
-			if failure == "stop" && !strings.Contains(f.logs.String(), "restored=true") {
-				t.Fatal("stop failure not rolled back:", f.logs.String())
+			_, blocked := f.u.blocked["web"]
+			if (failure == "stop" || failure == "stopped by another client") && blocked {
+				t.Fatal("a stop that changed nothing blocked the digest")
 			}
-			if failure == "restart old" && !strings.Contains(f.logs.String(), "restored=false") {
-				t.Fatal("failed restart reported as restored:", f.logs.String())
+			unverified := failure == "restart old" || failure == "rename unknown"
+			if unverified && !strings.Contains(f.logs.String(), "restored=false") {
+				t.Fatal("unverified restoration reported as restored:", f.logs.String())
 			}
 			if _, ok := f.u.blocked["web"]; ok {
 				f.calls = append(f.calls, f.initial()...)
@@ -514,5 +537,16 @@ func TestPulledDigestBeforeReplacement(t *testing.T) {
 				t.Fatal("lost block")
 			}
 		})
+	}
+}
+
+func TestLateHealthReportDoesNotCount(t *testing.T) {
+	f := setup(t)
+	f.u.HealthTimeout = 50 * time.Millisecond
+	f.delay.Store(int64(300 * time.Millisecond)) // every reply
+	f.calls = []call{get("/containers/"+newID+"/json", f.container(newID, "web", true, "healthy"))}
+	cfg := &recreate.Config{Healthcheck: &recreate.Healthcheck{Test: []string{"CMD", "check"}}}
+	if err := f.u.prove(t.Context(), newID, cfg); err == nil {
+		t.Fatal("accepted a health report after the deadline")
 	}
 }

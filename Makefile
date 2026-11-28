@@ -31,7 +31,8 @@ fmt: ## Reformat the sources with gofmt
 
 .PHONY: fmt-check
 fmt-check: ## Fail if a source file is not gofmt-formatted
-	@out=$$(gofmt -l .); if [ -n "$$out" ]; then echo "gofmt needed on:"; echo "$$out"; exit 1; fi
+	@out=$$(gofmt -l .) || exit 1; \
+	if [ -n "$$out" ]; then echo "gofmt needed on:"; echo "$$out"; exit 1; fi
 
 .PHONY: vet
 vet: ## Run go vet, the integration test included
@@ -40,8 +41,8 @@ vet: ## Run go vet, the integration test included
 
 .PHONY: nodeps
 nodeps: ## Fail if go.mod requires any module
-	@deps=$$($(GO) list -m -f '{{if not .Main}}{{.Path}}{{end}}' all); \
-	if [ -n "$$deps" ]; then echo "go.mod must not require any module:"; echo "$$deps"; exit 1; fi
+	@mod=$$($(GO) mod edit -json) || exit 1; \
+	case "$$mod" in *'"Require"'*) echo "go.mod must not require any module"; exit 1;; esac
 
 .PHONY: lint
 lint: ## Run golangci-lint (staticcheck, revive, gocritic, errcheck, ...)

@@ -55,5 +55,6 @@ targets.
 - `internal/dockerapi` owns the Unix transport and method/path allow-list.
 - `internal/roots` embeds the public CA bundle and records its checksum.
 - `internal/registry` parses image references, challenges, tokens and digests.
+- `internal/neterror` reduces HTTP errors to causes that are safe to log.
 - `internal/credentials` reads credentials and enforces realm host pairs.
 - `internal/updater` owns the cycle, rollback and self-update handover.

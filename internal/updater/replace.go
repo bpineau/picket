@@ -52,14 +52,20 @@ func (u *Updater) replace(ctx context.Context, name string, old recreate.Contain
 
 	if !self {
 		u.step(name, "stop")
-		if err := u.docker.Stop(ctx, old.ID); err != nil {
+		if err := u.stop(ctx, old.ID); err != nil {
+			if errors.Is(err, errNothingDone) {
+				return false, err // nothing to undo: retried at the next cycle
+			}
 			return fail("stop", err)
 		}
 	}
 	u.step(name, "rename")
 	if err := u.docker.Rename(ctx, old.ID, name+recoverySuffix); err != nil {
-		// The reply can be lost after the rename took effect.
-		renamed = u.hasName(ctx, old.ID, name+recoverySuffix)
+		// The reply can be lost after the rename took effect. When that cannot
+		// be checked, undo it anyway: renaming back then fails, which reports
+		// the restoration as unverified.
+		now, inspectErr := u.docker.Inspect(ctx, old.ID)
+		renamed = inspectErr != nil || now.Name == "/"+name+recoverySuffix
 		return fail("rename", err)
 	}
 	renamed = true
@@ -109,10 +115,32 @@ func (u *Updater) step(name, step string) {
 	u.log.Info("recreate", "container", name, "step", step)
 }
 
-// hasName reports whether container id is known to be called name.
-func (u *Updater) hasName(ctx context.Context, id, name string) bool {
-	c, err := u.docker.Inspect(ctx, id)
-	return err == nil && c.Name == "/"+name
+// errNothingDone reports a failed stop that changed nothing to undo.
+var errNothingDone = errors.New("nothing changed")
+
+// stop stops the old container. A failed stop is checked against the
+// container's state: still running means nothing happened, and the update is
+// retried at the next cycle; stopped means the reply was lost after the stop
+// took effect, and the replacement goes on. A container that was already
+// stopped (304) was stopped by someone else since the check: picket leaves it
+// stopped rather than start it again.
+func (u *Updater) stop(ctx context.Context, id string) error {
+	err := u.docker.Stop(ctx, id)
+	if err == nil {
+		return nil
+	}
+	if errors.Is(err, dockerapi.Status(http.StatusNotModified)) {
+		return fmt.Errorf("%w: %w", errNothingDone, errors.New("stopped by another client during the update"))
+	}
+	c, inspectErr := u.docker.Inspect(ctx, id)
+	switch {
+	case inspectErr != nil:
+		return errors.Join(err, inspectErr)
+	case c.State.Running:
+		return fmt.Errorf("%w: %w", errNothingDone, err)
+	default:
+		return nil
+	}
 }
 
 // restore undoes a partial replacement: it deletes the replacement, gives the
@@ -165,15 +193,20 @@ func (u *Updater) clean(ctx context.Context, name string, p *cleanup) error {
 		p.oldID = ""
 	}
 	err := u.docker.RemoveImage(ctx, p.oldImage)
-	if errors.Is(err, dockerapi.Status(http.StatusConflict)) || errors.Is(err, dockerapi.Status(http.StatusNotFound)) {
-		return nil // still used by another container, or already gone
+	switch {
+	case errors.Is(err, dockerapi.Status(http.StatusConflict)):
+		u.log.Info("image kept", "container", name, "image", p.oldImage, "reason", "used by another container")
+		return nil
+	case errors.Is(err, dockerapi.Status(http.StatusNotFound)):
+		return nil // already gone
 	}
 	return err
 }
 
 // prove waits until a new container is up: healthy before HealthTimeout when
 // it has a healthcheck, otherwise running without a restart for the whole
-// Settle period. A container that stops fails at once.
+// Settle period. A container that stops fails at once, and a health report
+// that arrives after the deadline does not count.
 func (u *Updater) prove(ctx context.Context, id string, config *recreate.Config) error {
 	health := config.HasHealthcheck()
 	wait := u.Settle
@@ -181,11 +214,23 @@ func (u *Updater) prove(ctx context.Context, id string, config *recreate.Config)
 		wait = u.HealthTimeout
 	}
 	deadline := time.Now().Add(wait)
+	late := errors.New("replacement not healthy before the deadline")
 	for {
-		probe, cancel := context.WithTimeout(ctx, 5*time.Second)
+		limit := time.Now().Add(5 * time.Second)
+		if health {
+			if !time.Now().Before(deadline) {
+				return late
+			}
+			if deadline.Before(limit) {
+				limit = deadline
+			}
+		}
+		probe, cancel := context.WithDeadline(ctx, limit)
 		c, err := u.docker.Inspect(probe, id)
 		cancel()
 		switch {
+		case health && !time.Now().Before(deadline):
+			return late
 		case err != nil:
 			return err
 		case !c.State.Running:
@@ -196,16 +241,13 @@ func (u *Updater) prove(ctx context.Context, id string, config *recreate.Config)
 			return errors.New("replacement restarted")
 		}
 		remaining := time.Until(deadline)
-		if remaining <= 0 {
-			if health {
-				return errors.New("replacement not healthy before the deadline")
-			}
+		if !health && remaining <= 0 {
 			return nil
 		}
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
-		case <-time.After(min(time.Second, remaining)):
+		case <-time.After(max(0, min(time.Second, remaining))):
 		}
 	}
 }

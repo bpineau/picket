@@ -77,11 +77,13 @@ For private GHCR packages, use a dedicated token with `read:packages`.
 The file is read again at every cycle, so it must be readable by picket's
 user (uid 65534 in the example below). Public GHCR packages normally work
 anonymously. Pulls through Docker receive only the scoped bearer token
-obtained by picket. Credentials, tokens and registry response bodies never
-appear in the log. Network errors identify causes such as DNS failure, timeout or
-certificate rejection. Docker errors report the HTTP status when available
-and recognized reasons such as `manifest unknown`. Raw error messages and
-token request URLs are omitted because they can contain credentials.
+obtained by picket. Credentials, tokens, URLs and registry response bodies
+never appear in the log. Network errors name their cause (DNS failure,
+timeout, certificate rejection) without the URL, which can carry a signed
+query. Docker errors keep the HTTP status and the daemon's message, cut to
+300 bytes, with every URL in it replaced by `<url>`; the message of a refused
+container creation is dropped, since it can quote the container's
+environment.
 
 ## Operation and recovery
 
@@ -100,7 +102,8 @@ renamed with the suffix `-picket-old`. Its replacement must become healthy
 or, without a healthcheck, stay running through the settle period without a
 restart. An auto-remove container cannot retain a rollback copy and is
 refused. After verification picket removes the previous container and asks
-Docker to remove its image. Shared images stay in use.
+Docker to remove its image; an image still used by another container is
+kept, and logged as such.
 
 On failure, picket removes its failed replacement, restores the old name and
 restarts the original container; `restored=false` and the error field report
@@ -137,6 +140,7 @@ time, level and msg, these keys are stable:
 | blocked | container, image, to, since, error |
 | error | container, image, error |
 | error cleared | container |
+| image kept | container, image, reason |
 | leftover | container, action |
 | cycle | checked, updated, failed, next |
 
@@ -249,9 +253,13 @@ It restricts socket families, file open flags and clone flags. A separate
 clone3 rule returns ENOSYS for runtime fallback. The read-only filesystem,
 socket permissions and the published syscall list are complementary controls.
 
-If stopping fails, the old container is started again whether or not it
-stopped. If renaming returns an error, picket inspects the old ID to learn
-whether the rename happened before undoing it. If Docker refuses to remove a failed
+If stopping fails, picket inspects the old container: still running, nothing
+changed and the update is retried at the next cycle; stopped, the reply was
+lost and the update goes on. A container found already stopped was stopped
+by someone else, and is left stopped. If renaming returns an error, picket
+inspects the old ID to learn whether the rename happened; when it cannot
+tell, it renames back anyway, and a failure of that is reported as
+`restored=false`. If Docker refuses to remove a failed
 replacement, picket retains the old container for manual recovery, so two
 processes cannot write its volumes together. A predecessor restarted under
 its recovery name also waits for manual recovery. On explicit TERM during
