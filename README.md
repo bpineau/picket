@@ -74,9 +74,13 @@ Mount a Docker config.json read-only for private images. Its `auths` entries
 can contain `auth` or username and password. A watched registry using
 `credsStore` or `credHelpers` requires an inline credential instead.
 For private GHCR packages, use a dedicated token with `read:packages`.
-Public GHCR packages normally work anonymously. Pulls through Docker receive
-only the scoped bearer token obtained by picket. Registry responses and
-credentials are excluded from diagnostics.
+The file is read again at every cycle, so it must be readable by picket's
+user (uid 65534 in the example below). Public GHCR packages normally work
+anonymously. Pulls through Docker receive only the scoped bearer token
+obtained by picket. Credentials, tokens and registry response bodies never
+appear in the log. Errors keep their cause: the network error, or the
+daemon's message, shortened, except for a refused container creation, whose
+message could quote the container's environment.
 
 ## Operation and recovery
 

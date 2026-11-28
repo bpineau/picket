@@ -1,6 +1,13 @@
 package dockerapi
 
 import (
+	"errors"
+	"fmt"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -8,14 +15,92 @@ import (
 func TestAllowList(t *testing.T) {
 	id := strings.Repeat("a", 64)
 	for _, tc := range []struct {
-		m, p string
-		ok   bool
+		method, path string
+		ok           bool
 	}{
-		{"GET", "/_ping", true}, {"GET", "/version", true}, {"GET", "/containers/json", true}, {"GET", "/containers/web/json", true}, {"GET", "/images/example.com/api/web:latest/json", true}, {"POST", "/images/create", true}, {"POST", "/containers/create", true}, {"POST", "/containers/" + id + "/rename", true}, {"POST", "/containers/" + id + "/stop", true}, {"POST", "/containers/" + id + "/start", true}, {"DELETE", "/containers/" + id, true}, {"DELETE", "/images/sha256:" + id, true},
-		{"GET", "/containers/web/logs", false}, {"DELETE", "/containers/web", false}, {"POST", "/containers/" + id + "/exec", false}, {"GET", "/images/../containers/web/json", false}, {"GET", "/images/a%2fb/json", false}, {"GET", "/v1.44/version", false}, {"POST", "/images/prune", false}, {"GET", "//version", false},
+		{"GET", "/_ping", true},
+		{"GET", "/version", true},
+		{"GET", "/containers/json", true},
+		{"GET", "/containers/web/json", true},
+		{"GET", "/images/example.com/api/web:latest/json", true},
+		{"POST", "/images/create", true},
+		{"POST", "/containers/create", true},
+		{"POST", "/containers/" + id + "/rename", true},
+		{"POST", "/containers/" + id + "/stop", true},
+		{"POST", "/containers/" + id + "/start", true},
+		{"DELETE", "/containers/" + id, true},
+		{"DELETE", "/images/sha256:" + id, true},
+
+		{"GET", "/containers/web/logs", false},
+		{"POST", "/containers/web/stop", false}, // mutations need a full ID
+		{"DELETE", "/containers/web", false},
+		{"POST", "/containers/" + id + "/exec", false},
+		{"POST", "/containers/" + id + "/json", false},
+		{"GET", "/images/../containers/web/json", false},
+		{"GET", "/images/a%2fb/json", false},
+		{"GET", "/v1.44/version", false},
+		{"POST", "/images/prune", false},
+		{"GET", "//version", false},
 	} {
-		if allowed(tc.m, tc.p) != tc.ok {
+		if allowed(tc.method, tc.path) != tc.ok {
 			t.Error(tc)
 		}
+	}
+}
+
+// daemon serves one fixed reply on a Unix socket, like the Docker daemon.
+func daemon(t *testing.T, status int, body string) *Client {
+	t.Helper()
+	dir, err := os.MkdirTemp("", "pk") // short: Unix socket paths are limited
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(dir) })
+	path := filepath.Join(dir, "s")
+	s := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(status)
+		fmt.Fprint(w, body)
+	}))
+	s.Listener.Close()
+	if s.Listener, err = net.Listen("unix", path); err != nil {
+		t.Fatal(err)
+	}
+	s.Start()
+	t.Cleanup(s.Close)
+	return New(path)
+}
+
+func TestErrorsKeepTheDaemonMessage(t *testing.T) {
+	id := strings.Repeat("a", 64)
+	c := daemon(t, 409, `{"message":"container is restarting"}`)
+	err := c.Stop(t.Context(), id)
+	if !errors.Is(err, Status(409)) || !strings.Contains(err.Error(), "container is restarting") {
+		t.Fatal(err)
+	}
+
+	// A create refusal can quote the submitted environment.
+	c = daemon(t, 400, `{"message":"invalid env SECRET=value"}`)
+	_, err = c.Create(t.Context(), "web", []byte(`{}`))
+	if !errors.Is(err, Status(400)) || strings.Contains(err.Error(), "SECRET") {
+		t.Fatal(err)
+	}
+
+	c = daemon(t, 200, `{"status":"Pulling"}`+"\n"+`{"error":"manifest unknown","errorDetail":{"message":"manifest unknown"}}`)
+	if err := c.Pull(t.Context(), "example.com/web", "latest", ""); err == nil || !strings.Contains(err.Error(), "manifest unknown") {
+		t.Fatal(err)
+	}
+}
+
+func TestStartTreatsAlreadyRunningAsStarted(t *testing.T) {
+	if err := daemon(t, 304, "").Start(t.Context(), strings.Repeat("a", 64)); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestShorten(t *testing.T) {
+	long := strings.Repeat("é", maxMessage) // two bytes each
+	got := shorten(long)
+	if len(got) > maxMessage+3 || !strings.HasSuffix(got, "...") || !strings.HasPrefix(long, strings.TrimSuffix(got, "...")) {
+		t.Fatal(len(got))
 	}
 }

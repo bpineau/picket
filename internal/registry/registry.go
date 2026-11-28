@@ -18,10 +18,19 @@ import (
 	"github.com/bpineau/picket/internal/credentials"
 )
 
-const manifests = "application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.docker.distribution.manifest.v2+json, application/vnd.oci.image.manifest.v1+json"
+// manifests is the Accept header of a manifest HEAD: indexes first, so that a
+// multi-platform tag resolves to the digest Docker records when it pulls it.
+const manifests = "application/vnd.oci.image.index.v1+json, " +
+	"application/vnd.docker.distribution.manifest.list.v2+json, " +
+	"application/vnd.docker.distribution.manifest.v2+json, " +
+	"application/vnd.oci.image.manifest.v1+json"
 
-// Bearer credentials use the b64token alphabet from RFC 6750.
-var bearerToken = regexp.MustCompile(`^[A-Za-z0-9._~+/-]+=*$`)
+var (
+	// bearerToken is the b64token alphabet of RFC 6750.
+	bearerToken = regexp.MustCompile(`^[A-Za-z0-9._~+/-]+=*$`)
+	// authParam is the name of one parameter of a WWW-Authenticate challenge.
+	authParam = regexp.MustCompile(`^[a-z][a-z0-9_-]*$`)
+)
 
 // Client makes bounded registry requests and never follows redirects.
 type Client struct {
@@ -29,12 +38,27 @@ type Client struct {
 	realms credentials.Realms
 }
 
-// New uses the supplied trust roots and registry-to-realm credential policy.
+// New returns a client that trusts only roots and sends credentials only where
+// realms allows. It uses no proxy and never follows redirects.
 func New(roots *x509.CertPool, realms credentials.Realms) *Client {
-	tr := &http.Transport{TLSClientConfig: &tls.Config{RootCAs: roots, MinVersion: tls.VersionTLS12}, MaxResponseHeaderBytes: 16384, DisableCompression: true}
-	return &Client{&http.Client{Transport: tr, Timeout: 30 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}, realms}
+	transport := &http.Transport{
+		TLSClientConfig:        &tls.Config{RootCAs: roots, MinVersion: tls.VersionTLS12},
+		MaxResponseHeaderBytes: 16 << 10,
+		DisableCompression:     true,
+	}
+	return &Client{
+		http: &http.Client{
+			Transport:     transport,
+			Timeout:       30 * time.Second,
+			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+		},
+		realms: realms,
+	}
 }
 
+// challenge parses a WWW-Authenticate Bearer challenge, a list of quoted
+// key="value" parameters, and returns its realm and service. The realm must
+// be an HTTPS URL without user information.
 func challenge(s string) (*url.URL, string, error) {
 	bad := errors.New("invalid Bearer challenge")
 	scheme, rest, ok := strings.Cut(s, " ")
@@ -47,7 +71,7 @@ func challenge(s string) (*url.URL, string, error) {
 		k, v, ok := strings.Cut(rest, "=")
 		k = strings.ToLower(strings.TrimSpace(k))
 		v = strings.TrimSpace(v)
-		if !ok || !component.MatchString(k) || len(v) == 0 || v[0] != '"' {
+		if !ok || !authParam.MatchString(k) || len(v) == 0 || v[0] != '"' {
 			return nil, "", bad
 		}
 		var value strings.Builder
@@ -105,7 +129,7 @@ func (c *Client) token(ctx context.Context, r Reference, auth string, login cred
 	}
 	resp, err := c.http.Do(req)
 	if err != nil {
-		return "", errors.New("registry token request failed")
+		return "", fmt.Errorf("token request: %w", err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != 200 {
@@ -160,7 +184,7 @@ func (c *Client) Resolve(ctx context.Context, r Reference, login credentials.Log
 	for attempt := 0; attempt < 2; attempt++ {
 		resp, err := c.http.Do(req)
 		if err != nil {
-			return Manifest{}, errors.New("registry manifest request failed")
+			return Manifest{}, fmt.Errorf("manifest request: %w", err)
 		}
 		resp.Body.Close()
 		if resp.StatusCode == 401 && attempt == 0 {
