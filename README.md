@@ -144,6 +144,8 @@ processing any watched container. While a live successor can still complete
 handover, the predecessor waits, including after a lost start reply. During
 rollback Docker may remove a stopped successor. If it is still running,
 Docker refuses the removal and picket reports the need for manual recovery.
+After a failed self-rollback, the predecessor checks its own name again
+before updating any other target. While it has the recovery name it waits.
 Self-update requires both containers to be able to run briefly together (for example, without a shared fixed host port).
 The successor must be able to identify a single digest for its own repository.
 Pin picket by digest to review and deploy each new version manually.

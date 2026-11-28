@@ -895,3 +895,23 @@ func TestOlderEngineRequiresAClassicStore(t *testing.T) {
 		}
 	}
 }
+
+func TestFailedSelfRollbackStopsOtherUpdates(t *testing.T) {
+	f := setup(t)
+	f.u.ready = true
+	f.u.SelfID = oldID
+	f.u.Names = []string{"web", "api"}
+	f.calls = append(f.initial(), f.pull()...)
+	f.calls = append(f.calls,
+		post("/containers/"+oldID+"/rename?name=web-picket-old"),
+		call{"POST /containers/create?name=web&platform=linux%2Farm64", fmt.Sprintf(`{"Id":%q}`, newID), 201},
+		get("/containers/"+newID+"/json", f.container(newID, "web", false, "")),
+		post("/containers/"+newID+"/start"),
+		get("/containers/"+newID+"/json", f.container(newID, "web", false, "")),
+		// Docker's restart policy brought the successor back before removal.
+		call{remove(newID, false).request, "", 409},
+	)
+	if code := f.u.Run(nil, nil); code != 1 || f.u.ready || !strings.Contains(f.logs.String(), "restored=false") {
+		t.Fatal(code, f.logs.String())
+	}
+}

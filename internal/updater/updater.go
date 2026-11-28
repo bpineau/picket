@@ -128,6 +128,9 @@ func (u *Updater) Run(term, hup <-chan os.Signal) int {
 					failed++
 				}
 				u.report(name, image, err)
+				if !u.ready {
+					break
+				}
 			}
 		}
 		u.summary(checked, updated, failed)

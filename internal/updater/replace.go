@@ -47,6 +47,11 @@ func (u *Updater) replace(ctx context.Context, name string, old recreate.Contain
 		err = fmt.Errorf("%s: %w", step, err)
 		undo := u.restore(ctx, name, old.ID, newID, step, self)
 		if undo != nil {
+			if self {
+				// A successor may take over at any time. Run the startup
+				// ownership check again before touching another target.
+				u.ready = false
+			}
 			err = fmt.Errorf("%w; rollback: %w", err, undo)
 		}
 		u.blocked[name] = block{to, time.Now(), err}
