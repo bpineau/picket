@@ -217,26 +217,17 @@ func TestTransactions(t *testing.T) {
 					script = append(script, pull[0])
 					return
 				}
-				if failure == "stop" || failure == "lost stop reply" {
-					// Watch the stop for no longer than the test can wait.
-					stopMargin = 0
-					t.Cleanup(func() { stopMargin = 5 * time.Second })
-					pull[2].body = strings.Replace(pull[2].body, `"Config":{`, `"Config":{"StopTimeout":0,`, 1)
-				}
 				script = append(script, pull...)
 				if !self {
 					c := post("/containers/" + oldID + "/stop")
 					switch failure {
-					case "stop", "lost stop reply":
-						// The reply is lost: the state decides. Still running
-						// once the stop timeout is over, nothing changed.
-						c.status = 500
-						running := failure == "stop"
-						script = append(script, c, get("/containers/"+oldID+"/json", f.container(oldID, "web", running, "")))
-						if running {
-							script = append(script, post("/containers/"+oldID+"/start"))
-							return
-						}
+					case "stop":
+						c.status = 409
+						script = append(script, c)
+						return
+					case "lost stop reply":
+						c.status = 0
+						script = append(script, c, get("/containers/"+oldID+"/json", f.container(oldID, "web", false, "")))
 					case "stopped by another client":
 						c.status = 304
 						script = append(script, c)
@@ -355,6 +346,20 @@ func TestTransactions(t *testing.T) {
 	}
 }
 
+func TestStopObservation(t *testing.T) {
+	for _, tc := range []struct {
+		timeout *int
+		want    time.Duration
+	}{
+		{nil, 15 * time.Second}, {new(-1), 15 * time.Second}, {new(0), 5 * time.Second},
+		{new(60), 65 * time.Second}, {new(3600), 305 * time.Second},
+	} {
+		if got := stopObservation(tc.timeout); got != tc.want {
+			t.Errorf("got %v, want %v", got, tc.want)
+		}
+	}
+}
+
 func TestLostStopReplyIsWatched(t *testing.T) {
 	f := setup(t)
 	running := f.container(oldID, "web", true, "")
@@ -362,13 +367,78 @@ func TestLostStopReplyIsWatched(t *testing.T) {
 	if err := json.Unmarshal([]byte(running), &old); err != nil {
 		t.Fatal(err)
 	}
-	// Docker goes on stopping the container after the reply was lost.
+	// The connection drops, and even the first inspect fails. Docker
+	// still completes the stop of the original run.
 	f.calls = []call{
-		{"POST /containers/" + oldID + "/stop", "", 500},
+		{"POST /containers/" + oldID + "/stop", "", 0},
+		{"GET /containers/" + oldID + "/json", "", 500},
 		get("/containers/"+oldID+"/json", running),
 		get("/containers/"+oldID+"/json", f.container(oldID, "web", false, "")),
 	}
 	if err := f.u.stop(t.Context(), "web", old); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestUnconfirmedStopAcrossCycles(t *testing.T) {
+	for _, inspect := range []string{"still running", "unavailable"} {
+		t.Run(inspect, func(t *testing.T) {
+			f := setup(t)
+			f.u.ready = true
+			running := f.container(oldID, "web", true, "")
+			var old recreate.Container
+			if err := json.Unmarshal([]byte(running), &old); err != nil {
+				t.Fatal(err)
+			}
+			old.Config.StopTimeout = new(-1)
+			observation := get("/containers/"+oldID+"/json", running)
+			if inspect == "unavailable" {
+				observation.status = 500
+			}
+			f.calls = []call{{"POST /containers/" + oldID + "/stop", "", 0}, observation}
+			ctx, cancel := context.WithTimeout(t.Context(), 300*time.Millisecond)
+			defer cancel()
+			if err := f.u.stop(ctx, "web", old); err == nil {
+				t.Fatal("expected unconfirmed stop")
+			}
+
+			// No pending update, but the stop might still finish.
+			idle := f.initial()
+			idle[2].body = f.image(oldImage, nextDigest)
+			f.calls = append(f.calls, idle...)
+			if code := f.u.Run(nil, nil); code != 1 {
+				t.Fatal(code)
+			}
+
+			for range 2 {
+				f.calls = append(f.calls, get("/containers/json", "[]"), get("/containers/web/json", f.container(oldID, "web", false, "")))
+				if code := f.u.Run(nil, nil); code != 1 {
+					t.Fatal(code)
+				}
+			}
+			if strings.Count(f.logs.String(), "container stopped after an unconfirmed stop") != 2 {
+				t.Fatal(f.logs.String())
+			}
+
+			// The operator restarted the original container and stopped it
+			// again. That later execution does not inherit the first stop.
+			stopped := strings.Replace(f.container(oldID, "web", false, ""), `"State":{`, `"State":{"StartedAt":"2026-01-01T00:00:00Z",`, 1)
+			f.calls = append(f.calls, get("/containers/json", "[]"), get("/containers/web/json", stopped))
+			if code := f.u.Run(nil, nil); code != 0 {
+				t.Fatal(code, f.logs.String())
+			}
+		})
+	}
+}
+
+func TestStopLeavesChangedRunAlone(t *testing.T) {
+	f := setup(t)
+	var old recreate.Container
+	if err := json.Unmarshal([]byte(f.container(oldID, "web", true, "")), &old); err != nil {
+		t.Fatal(err)
+	}
+	f.calls = []call{{"POST /containers/" + oldID + "/stop", "", 0}, get("/containers/"+oldID+"/json", f.container(oldID, "other", false, ""))}
+	if err := f.u.stop(t.Context(), "web", old); err == nil || !strings.Contains(err.Error(), "changed during stop") {
 		t.Fatal(err)
 	}
 }

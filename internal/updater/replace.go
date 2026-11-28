@@ -105,46 +105,48 @@ func (u *Updater) step(name, step string) {
 	u.log.Info("recreate", "container", name, "step", step)
 }
 
-// stopMargin is how long, beyond its stop timeout, a container is watched
-// after a stop whose reply was lost.
-var stopMargin = 5 * time.Second
+// stopObservation is a polling budget, not a guarantee of when the process
+// will exit. An unlimited daemon timeout must not hold up other targets.
+func stopObservation(timeout *int) time.Duration {
+	seconds := 10
+	if timeout != nil && *timeout >= 0 {
+		seconds = min(*timeout, 300)
+	}
+	return time.Duration(seconds+5) * time.Second
+}
 
-// stop stops the old container. A definite refusal (a 4xx, or 304 for a
-// container someone else already stopped) is returned as is. After a lost
-// reply or a daemon error, Docker may still be stopping it: picket watches the
-// same run until its stop timeout has passed, since Docker kills it then. Seen
-// stopped, the stop took effect and the replacement goes on. Still running,
-// nothing changed: picket makes sure it runs and returns the error, and the
-// update is attempted again at the next cycle.
+// stop lets Docker use the configured stop timeout, including an unlimited
+// one. If the reply is lost, briefly look for a confirmed exit of the same
+// run. The observation deadline only bounds our wait; Docker may still act.
 func (u *Updater) stop(ctx context.Context, name string, old recreate.Container) error {
 	err := u.docker.Stop(ctx, old.ID)
 	if err == nil {
+		delete(u.unconfirmed, name)
 		return nil
 	}
 	if status, ok := errors.AsType[dockerapi.Status](err); ok && status < 500 {
-		return err
+		return err // includes 304: already stopped
 	}
-	timeout := 10 * time.Second // Docker's default
-	if t := old.Config.StopTimeout; t != nil && *t >= 0 {
-		timeout = time.Duration(*t) * time.Second
-	}
-	deadline := time.Now().Add(timeout + stopMargin)
+
+	run := runOf(old)
+	u.unconfirmed[name] = run
+	watch, cancel := context.WithTimeout(ctx, stopObservation(old.Config.StopTimeout))
+	defer cancel()
 	for {
-		c, inspectErr := u.docker.Inspect(ctx, old.ID)
-		switch {
-		case inspectErr != nil:
-			return errors.Join(err, inspectErr, u.docker.Start(ctx, old.ID))
-		case c.Name != "/"+name || c.State.StartedAt != old.State.StartedAt:
-			return fmt.Errorf("container changed during stop: %w", err)
-		case !c.State.Running:
-			return nil
-		case !time.Now().Before(deadline):
-			return errors.Join(fmt.Errorf("stop unconfirmed: %w", err), u.docker.Start(ctx, old.ID))
+		c, inspectErr := u.docker.Inspect(watch, old.ID)
+		if inspectErr == nil {
+			if runOf(c) != run || c.Name != "/"+name {
+				return fmt.Errorf("container changed during stop: %w", err)
+			}
+			if !c.State.Running {
+				delete(u.unconfirmed, name)
+				return nil
+			}
 		}
 		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-time.After(min(time.Second, time.Until(deadline))):
+		case <-watch.Done():
+			return fmt.Errorf("stop unconfirmed: %w", errors.Join(err, inspectErr, watch.Err()))
+		case <-time.After(time.Second):
 		}
 	}
 }

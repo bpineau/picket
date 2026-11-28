@@ -254,12 +254,19 @@ clone3 rule returns ENOSYS for runtime fallback. The read-only filesystem,
 socket permissions and the published syscall list are complementary controls.
 
 A stop refused as already stopped (HTTP 304) leaves the container alone.
-After a lost reply or a daemon server error, Docker may still be stopping
-the container: picket watches the same run (same ID, name and start time)
-until its stop timeout has passed, plus a margin, since Docker kills the
-process then. Seen stopped, the replacement continues. Still running at the
-end, nothing changed: picket makes sure it runs and retries the update at the
-next cycle. A run that changed meanwhile is left to the operator.
+After a lost reply or daemon server error, picket checks the same ID, name
+and start time. It polls for the configured stop timeout (up to five
+minutes) plus five seconds, or for 15 seconds if the timeout is unset or
+unlimited. Docker keeps its own stop timeout. If the same run stops during
+this check, the replacement continues. Otherwise picket leaves the
+container alone and moves on to the next target. It can retry an update
+while the same run is still running. Each cycle reports an unresolved stop,
+including a later exit, until a stop is confirmed, the target is restarted
+or replaced, or the operator acknowledges it with SIGHUP.
+
+This tracking is in memory. If picket itself exits between sending the
+stop and renaming the old container, the recovery name may not exist.
+Check the original name and the last `recreate` step before taking action.
 
 After a rename failure, picket checks the old ID. An unexpected third name
 requires manual recovery. If inspection fails, picket tries to restore the
