@@ -31,14 +31,15 @@ jobs:
           cache: false
       - name: Check sources and race-test
         run: |
-          test -z "$(go list -m -f '{{if not .Main}}{{.Path}}{{end}}' all)"
+          go mod edit -json | jq -e '(.Require // [] | length) == 0'
           test -z "$(gofmt -l .)"
           go vet ./...
           go test -race -timeout 120s ./...
       - name: Run confined integration and record idle memory
         run: |
+          command -v strace || sudo apt-get install -y strace
           mkdir -p dist
-          PICKET_TEST_MEMORY_FILE="$PWD/dist/memory-$ARCH.txt" go test -tags integration -count=1 -timeout 12m -run '^TestDockerIntegration$' -v .
+          PICKET_TEST_INSTALL_CA=1 PICKET_TEST_MEMORY_FILE="$PWD/dist/memory-$ARCH.txt" go test -tags integration -count=1 -timeout 12m -run '^TestDockerIntegration$' -v .
           test -s "dist/memory-$ARCH.txt"
       - name: Verify reproducible release binary
         run: |

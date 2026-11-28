@@ -197,5 +197,28 @@ CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -buildvcs=false \
   -ldflags="-s -w -buildid= -X main.version=$(git describe --tags --exact-match)" \
   -o picket .
 sha256sum picket
-gh attestation verify oci://ghcr.io/example/picket@sha256:<digest> --repo example/picket
+gh attestation verify "oci://ghcr.io/example/picket@${PICKET_IMAGE_DIGEST}" --repo example/picket
 ```
+
+## Running the integration test
+
+On a Linux host with a local Docker Engine, Compose, strace and Go, run:
+
+```sh
+go test -tags integration -count=1 -v -timeout 12m -run '^TestDockerIntegration$' .
+```
+
+The test creates a loopback TLS registry, a two-network Compose service and
+disposable updater containers. It builds a temporary binary that trusts the
+fixture certificate. It checks volume data, inherited settings, Compose
+ownership and self-update under the release profile. For the idle measurement
+it runs the shipping image with its public roots and a digest-pinned target.
+If the daemon requires a CA for loopback, run on a disposable host with
+`PICKET_TEST_INSTALL_CA=1` and sudo access to install and remove the test CA.
+
+The profile defaults to EPERM. It includes the calls traced during a real
+cycle on both Linux architectures, runtime signal and thread operations,
+and the calls runc needs between installing seccomp and executing picket.
+It restricts socket families, file open flags and clone flags. A separate
+clone3 rule returns ENOSYS for runtime fallback. The read-only filesystem,
+socket permissions and the published syscall list are complementary controls.
