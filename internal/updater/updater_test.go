@@ -298,7 +298,8 @@ func TestTransactions(t *testing.T) {
 				}
 				if failure == "health" {
 					f.u.HealthTimeout = 250 * time.Millisecond
-					script = append(script, get("/containers/"+newID+"/json", f.container(newID, "web", true, "starting")))
+					starting := get("/containers/"+newID+"/json", f.container(newID, "web", true, "starting"))
+					script = append(script, starting, starting)
 					rollback(true, true)
 					return
 				}
@@ -317,6 +318,9 @@ func TestTransactions(t *testing.T) {
 			wantErr := !wantChange && failure != "dry run"
 			if wantErr != (err != nil) || changed != wantChange {
 				t.Fatal(changed, err)
+			}
+			if wantChange && !strings.Contains(f.logs.String(), `msg="image kept" container=web image=`+oldImage+` reason="Docker HTTP 409"`) {
+				t.Fatal(f.logs.String())
 			}
 			if failure == "tag moved" && !strings.Contains(f.logs.String(), "msg=updated container=web image="+f.ref+" from="+prevDigest+" to="+movedDigest) {
 				t.Fatal(f.logs.String())
@@ -583,6 +587,18 @@ func TestPulledDigestBeforeReplacement(t *testing.T) {
 				t.Fatal("lost block")
 			}
 		})
+	}
+}
+
+func TestShortHealthWindowAllowsAnotherProbe(t *testing.T) {
+	f := setup(t)
+	f.u.HealthTimeout = 400 * time.Millisecond
+	for _, status := range []string{"starting", "healthy"} {
+		f.calls = append(f.calls, get("/containers/"+newID+"/json", f.container(newID, "web", true, status)))
+	}
+	cfg := &recreate.Config{Healthcheck: &recreate.Healthcheck{Test: []string{"CMD", "check"}}}
+	if err := f.u.prove(t.Context(), newID, cfg); err != nil {
+		t.Fatal(err)
 	}
 }
 

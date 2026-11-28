@@ -99,10 +99,11 @@ A locally built image may have no previous manifest digest.
 The old container is stopped with its configured signal and timeout, then
 renamed with the suffix `-picket-old`. Its replacement must become healthy
 or, without a healthcheck, stay running through the settle period without a
-restart. An auto-remove container cannot retain a rollback copy and is
+restart. Health polling reserves time for a final inspect before the deadline. An auto-remove container cannot retain a rollback copy and is
 refused. After verification picket removes the previous container and asks
-Docker to remove its image; an image still used by another container is
-kept, and logged as such.
+Docker to remove its image. A conflict leaves the image in place and logs
+`image kept` with reason `Docker HTTP 409`. Another container or additional
+tags can both cause this conflict.
 
 On failure, picket removes its failed replacement, restores the old name and
 restarts the original container; `restored=false` and the error field report

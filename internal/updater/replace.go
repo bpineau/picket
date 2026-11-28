@@ -199,7 +199,7 @@ func (u *Updater) clean(ctx context.Context, name string, p *cleanup) error {
 	err := u.docker.RemoveImage(ctx, p.oldImage)
 	switch {
 	case errors.Is(err, dockerapi.Status(http.StatusConflict)):
-		u.log.Info("image kept", "container", name, "image", p.oldImage, "reason", "used by another container")
+		u.log.Info("image kept", "container", name, "image", p.oldImage, "reason", "Docker HTTP 409")
 		return nil
 	case errors.Is(err, dockerapi.Status(http.StatusNotFound)):
 		return nil // already gone
@@ -248,10 +248,19 @@ func (u *Updater) prove(ctx context.Context, id string, config *recreate.Config)
 		if !health && remaining <= 0 {
 			return nil
 		}
+		delay := min(time.Second, remaining)
+		if health {
+			// Leave time for one more inspect before the deadline, even
+			// when the entire health timeout is shorter than a poll interval.
+			finalWindow := min(100*time.Millisecond, wait/4)
+			if remaining > finalWindow {
+				delay = min(delay, remaining-finalWindow)
+			}
+		}
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
-		case <-time.After(max(0, min(time.Second, remaining))):
+		case <-time.After(delay):
 		}
 	}
 }
