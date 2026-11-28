@@ -147,3 +147,55 @@ network inputs and credential routing. Finish with `internal/recreate`
 and `internal/updater` for the replacement payload and recovery sequence.
 The daemon, toolchain, public PKI and publishers of the selected tags are
 trusted. Image labels cannot select another container or registry.
+
+## Deployment
+
+Substitute the image owner, release tag, manifest digest and numeric group of
+the Docker socket. Put the release's `picket-seccomp.json` beside the Compose
+file. Include the credential mount and flag only for private images.
+
+```yaml
+services:
+  picket:
+    image: ghcr.io/example/picket:v1.0.0@${PICKET_IMAGE_DIGEST}
+    restart: unless-stopped
+    user: "65534:${DOCKER_SOCKET_GID}"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+      - seccomp=./picket-seccomp.json
+    mem_limit: 32m
+    pids_limit: 32
+    stop_grace_period: 3m
+    command: ["--containers", "web,api", "--docker-config", "/config.json"]
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - ./registry-auth.json:/config.json:ro
+```
+
+With daemon user namespace remapping, add `userns_mode: host` to this
+service so the socket's group has its host meaning. The final filesystem
+contains one static executable. picket needs no writeable state, child
+processes, listening ports or capabilities.
+
+## Verifying a release
+
+Tag builds require the test workflow on native amd64 and arm64 runners.
+It runs formatting, vet, race tests, a dependency check and a confined
+Docker integration. It compares two independently compiled binaries and
+the binary exported from the Dockerfile. The build stage compiles offline
+using the pinned Go image. The release job publishes the multi-platform
+image to GHCR and attests its digest.
+
+The workflow run has binary artifacts with SHA-256 sums, idle memory and
+the seccomp file. Its job summary records the image digest. Check out the
+release tag, then reproduce a Linux binary with Go 1.27.4:
+
+```sh
+CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -buildvcs=false \
+  -ldflags="-s -w -buildid= -X main.version=$(git describe --tags --exact-match)" \
+  -o picket .
+sha256sum picket
+gh attestation verify oci://ghcr.io/example/picket@sha256:<digest> --repo example/picket
+```

@@ -1,0 +1,8 @@
+*
+!go.mod
+!main.go
+!internal/
+!internal/**/
+!internal/**/*.go
+**/*_test.go
+!internal/roots/cacert.pem

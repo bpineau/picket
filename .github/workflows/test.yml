@@ -1,0 +1,61 @@
+name: Test
+on:
+  pull_request:
+  push:
+    branches: [master]
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  gate:
+    strategy:
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            arch: amd64
+          - runner: ubuntu-24.04-arm
+            arch: arm64
+    runs-on: ${{ matrix.runner }}
+    env:
+      GOTOOLCHAIN: local
+      ARCH: ${{ matrix.arch }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
+        with:
+          go-version: '1.27.4'
+          cache: false
+      - name: Check sources and race-test
+        run: |
+          test -z "$(go list -m -f '{{if not .Main}}{{.Path}}{{end}}' all)"
+          test -z "$(gofmt -l .)"
+          go vet ./...
+          go test -race -timeout 120s ./...
+      - name: Run confined integration and record idle memory
+        run: |
+          mkdir -p dist
+          PICKET_TEST_MEMORY_FILE="$PWD/dist/memory-$ARCH.txt" go test -tags integration -count=1 -timeout 12m -run '^TestDockerIntegration$' -v .
+          test -s "dist/memory-$ARCH.txt"
+      - name: Verify reproducible release binary
+        run: |
+          version=dev
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then version="$GITHUB_REF_NAME"; fi
+          export CGO_ENABLED=0
+          for build in 1 2; do
+            GOCACHE="$RUNNER_TEMP/cache-$build" go build -trimpath -buildvcs=false -ldflags="-s -w -buildid= -X main.version=$version" -o "$RUNNER_TEMP/picket-$build" .
+          done
+          cmp "$RUNNER_TEMP/picket-1" "$RUNNER_TEMP/picket-2"
+          docker buildx build --build-arg VERSION="$version" --output type=local,dest="$RUNNER_TEMP/rootfs" .
+          cmp "$RUNNER_TEMP/picket-1" "$RUNNER_TEMP/rootfs/picket"
+          cp "$RUNNER_TEMP/picket-1" "dist/picket-linux-$ARCH"
+          (cd dist && sha256sum "picket-linux-$ARCH" > "sha256-$ARCH.txt")
+          cp picket-seccomp.json dist/
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: picket-linux-${{ matrix.arch }}
+          path: dist/
+          if-no-files-found: error
