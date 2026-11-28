@@ -97,13 +97,16 @@ jobs:
           type=application/vnd.oci.image.index.v1+json
           token="$(curl -fsS -u "$GITHUB_ACTOR:$GH_TOKEN" \
             "https://ghcr.io/token?service=ghcr.io&scope=repository:$repo:pull,push" | jq -er .token)"
-          tagged="$(curl -fsS -X PUT -H "Authorization: Bearer $token" -H "Content-Type: $type" \
-            --data-binary "@$RUNNER_TEMP/index.json" -D - -o /dev/null \
-            "https://ghcr.io/v2/$repo/manifests/$GITHUB_REF_NAME" |
-            tr -d '\r' | awk -F': ' 'tolower($1) == "docker-content-digest" { print $2 }')"
-          test "$tagged" = "$DIGEST"
+          # The version tag first, then latest, which a self-updating picket follows.
+          for tag in "$GITHUB_REF_NAME" latest; do
+            tagged="$(curl -fsS -X PUT -H "Authorization: Bearer $token" -H "Content-Type: $type" \
+              --data-binary "@$RUNNER_TEMP/index.json" -D - -o /dev/null \
+              "https://ghcr.io/v2/$repo/manifests/$tag" |
+              tr -d '\r' | awk -F': ' 'tolower($1) == "docker-content-digest" { print $2 }')"
+            test "$tagged" = "$DIGEST"
+          done
           {
-            echo "$NAME:$GITHUB_REF_NAME = $NAME@$DIGEST"
+            echo "$NAME:$GITHUB_REF_NAME = $NAME:latest = $NAME@$DIGEST"
             echo '~~~'
             cat dist/sha256-*.txt dist/memory-*.txt
             sha256sum picket-seccomp.json

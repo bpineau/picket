@@ -37,8 +37,9 @@ With user namespace remapping, add `userns_mode: host` so that the socket's
 group keeps its host meaning. The image holds one static binary; picket needs
 no writable path, capability, child process or listening port.
 
-To update picket itself, list its own container in `--containers`. That trusts
-whoever can push its tag; pin it by digest to review each version instead.
+To update picket itself, list its own container in `--containers` and run
+the `latest` tag, which every release moves. That trusts whoever can push the
+tag; pin a version by digest to review each one instead.
 Both containers run together for a few seconds, so they cannot share a fixed
 host port.
 
