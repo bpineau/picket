@@ -82,7 +82,7 @@ func TestAnonymousMountOptionsAndAutoRemoval(t *testing.T) {
 
 func TestAnonymousBindModes(t *testing.T) {
 	var old Container
-	err := json.Unmarshal([]byte(`{"Config":{"Image":"web"},"HostConfig":{"Binds":["/data:ro","/cache"]},"Mounts":[{"Type":"volume","Name":"saved","Destination":"/data"},{"Type":"volume","Name":"cache","Destination":"/cache"}]}`), &old)
+	err := json.Unmarshal([]byte(`{"Config":{"Image":"web"},"HostConfig":{"Binds":["/data/:ro","/cache","named:/keep/"],"Mounts":[{"Type":"volume","Target":"/opt/"}]},"Mounts":[{"Type":"volume","Name":"saved","Destination":"/data"},{"Type":"volume","Name":"cache","Destination":"/cache"},{"Type":"volume","Name":"named","Destination":"/keep"},{"Type":"volume","Name":"opt","Destination":"/opt"}]}`), &old)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -93,13 +93,14 @@ func TestAnonymousBindModes(t *testing.T) {
 	var out struct {
 		HostConfig struct {
 			Binds  []string
-			Mounts []json.RawMessage
+			Mounts []struct{ Source, Target string }
 		}
 	}
 	if err = json.Unmarshal(b, &out); err != nil {
 		t.Fatal(err)
 	}
-	if !reflect.DeepEqual(out.HostConfig.Binds, []string{"saved:/data:ro", "cache:/cache"}) || len(out.HostConfig.Mounts) != 0 {
+	if !reflect.DeepEqual(out.HostConfig.Binds, []string{"saved:/data/:ro", "cache:/cache", "named:/keep/"}) ||
+		len(out.HostConfig.Mounts) != 1 || out.HostConfig.Mounts[0].Source != "opt" {
 		t.Fatal(string(b))
 	}
 }
@@ -144,11 +145,13 @@ func TestHealthcheckKeepsOnlyOverriddenFields(t *testing.T) {
 }
 
 func TestSharedNetworkNamespaceDropsInheritedNames(t *testing.T) {
-	got := derive(t,
-		`{"Id":"aaaaaaaaaaaa1","Config":{"Image":"web","Hostname":"owner","Domainname":"example.com"},"HostConfig":{"NetworkMode":"container:owner"}}`,
-		`{"Config":{}}`)
-	if got["Hostname"] != nil || got["Domainname"] != nil {
-		t.Fatal("inherited names kept:", got)
+	for _, host := range []string{`{"NetworkMode":"container:owner"}`, `{"UTSMode":"host"}`} {
+		got := derive(t,
+			`{"Id":"aaaaaaaaaaaa1","Config":{"Image":"web","Hostname":"owner","Domainname":"example.com"},"HostConfig":`+host+`}`,
+			`{"Config":{}}`)
+		if got["Hostname"] != nil || got["Domainname"] != nil {
+			t.Fatal("inherited names kept:", host, got)
+		}
 	}
 }
 
@@ -157,7 +160,10 @@ func TestDeriveRefusesInvalidInspects(t *testing.T) {
 		"no config":              `{"HostConfig":{}}`,
 		"no host config":         `{"Config":{"Image":"web"}}`,
 		"bad auto-remove":        `{"Config":{"Image":"web"},"HostConfig":{"AutoRemove":"yes"}}`,
+		"bad volumes-from":       `{"Config":{"Image":"web"},"HostConfig":{"VolumesFrom":"other"}}`,
+		"volumes-from":           `{"Config":{"Image":"web"},"HostConfig":{"VolumesFrom":["other"]}}`,
 		"bad network mode":       `{"Config":{"Image":"web"},"HostConfig":{"NetworkMode":1}}`,
+		"bad uts mode":           `{"Config":{"Image":"web"},"HostConfig":{"UTSMode":1}}`,
 		"bad binds":              `{"Config":{"Image":"web"},"HostConfig":{"Binds":"/data"}}`,
 		"bad mounts":             `{"Config":{"Image":"web"},"HostConfig":{"Mounts":{}}}`,
 		"bad mount":              `{"Config":{"Image":"web"},"HostConfig":{"Mounts":[[]]}}`,

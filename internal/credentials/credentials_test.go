@@ -15,6 +15,9 @@ func TestFile(t *testing.T) {
 		bad              bool
 	}{
 		{`{"auths":{"https://index.docker.io/v1/":{"auth":"dTpw"}}}`, Hub, "u", false},
+		{`{"auths":{"registry-1.docker.io":{},"https://index.docker.io/v1/":{"auth":"dTpw"}}}`, Hub, "u", false},
+		{`{"auths":{"https://ghcr.io/v2/":{"auth":"dTpw"}}}`, "ghcr.io", "u", false},
+		{`{"credHelpers":{"https://ghcr.io":"pass"}}`, "ghcr.io", "", true},
 		{`{"credHelpers":{"other":"example"},"auths":{"example.com":{"username":"u","password":"p"}}}`, "example.com", "u", false},
 		{`{"auths":{"example.com":{"auth":"invalid"}}}`, "example.com", "", true},
 		{`{"credsStore":"keychain"}`, Hub, "", true},
@@ -65,7 +68,10 @@ func TestValidHost(t *testing.T) {
 }
 
 func TestRealms(t *testing.T) {
-	r, err := ParseRealms("registry.example.com=auth.example.com")
+	if r, err := ParseRealms(""); err != nil || !r.Allows(Hub, "auth.docker.io") {
+		t.Fatal(r, err)
+	}
+	r, err := ParseRealms("registry.example.com=auth.example.com,docker.io=hub.auth.example")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -76,6 +82,7 @@ func TestRealms(t *testing.T) {
 		{"registry.example.com", "registry.example.com", true}, // its own token service
 		{"registry.example.com", "auth.example.com", true},
 		{Hub, "auth.docker.io", true}, // built in
+		{Hub, "hub.auth.example", true},
 		{"registry.example.com", "evil.example.com", false},
 		{"other.example.com", "auth.example.com", false},
 	} {

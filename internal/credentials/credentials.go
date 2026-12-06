@@ -7,10 +7,12 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"maps"
 	"net"
 	"net/netip"
 	"os"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 )
@@ -62,20 +64,32 @@ func ipv6(s string) bool {
 	return err == nil && ip.Is6() && ip.Zone() == ""
 }
 
+// CanonicalHost normalizes a Docker config.json registry key to its host.
+func CanonicalHost(k string) string {
+	k = strings.TrimPrefix(strings.TrimPrefix(k, "https://"), "http://")
+	k, _, _ = strings.Cut(k, "/")
+	k = strings.ToLower(k)
+	if k == "docker.io" || k == "index.docker.io" {
+		return Hub
+	}
+	return k
+}
+
 // Realms maps operator-configured registry and realm pairs.
 type Realms map[[2]string]bool
 
 // ParseRealms validates a comma-separated list of registry=realm pairs.
 func ParseRealms(s string) (Realms, error) {
 	r := Realms{{Hub, "auth.docker.io"}: true}
-	if s != "" {
-		for pair := range strings.SplitSeq(s, ",") {
-			reg, host, ok := strings.Cut(pair, "=")
-			if !ok || !ValidHost(reg) || !ValidHost(host) {
-				return nil, errors.New("invalid registry=realm pair")
-			}
-			r[[2]string{reg, host}] = true
+	if s == "" {
+		return r, nil
+	}
+	for pair := range strings.SplitSeq(s, ",") {
+		reg, host, ok := strings.Cut(pair, "=")
+		if !ok || !ValidHost(reg) || !ValidHost(host) {
+			return nil, errors.New("invalid registry=realm pair")
 		}
+		r[[2]string{CanonicalHost(reg), host}] = true
 	}
 	return r, nil
 }
@@ -102,8 +116,7 @@ func read(path string) (config, error) {
 	defer f.Close()
 	const limit = 1 << 20
 	b, err := io.ReadAll(io.LimitReader(f, limit+1))
-	object := strings.HasPrefix(strings.TrimSpace(string(b)), "{")
-	if err != nil || len(b) > limit || !object || json.Unmarshal(b, &cfg) != nil {
+	if err != nil || len(b) > limit || !strings.HasPrefix(strings.TrimSpace(string(b)), "{") || json.Unmarshal(b, &cfg) != nil {
 		return cfg, errors.New("invalid or oversized Docker config.json")
 	}
 	return cfg, nil
@@ -118,21 +131,17 @@ func Lookup(path, host string) (Login, error) {
 	if err != nil {
 		return Login{}, err
 	}
-	keys := []string{host}
-	if host == Hub {
-		keys = append(keys, "https://index.docker.io/v1/", "docker.io", "index.docker.io")
-	}
 	if cfg.CredsStore != "" {
 		return Login{}, ErrHelper
 	}
-	for _, k := range keys {
-		if cfg.CredHelpers[k] != "" {
+	for k, helper := range cfg.CredHelpers {
+		if helper != "" && CanonicalHost(k) == host {
 			return Login{}, ErrHelper
 		}
 	}
-	for _, k := range keys {
-		e, ok := cfg.Auths[k]
-		if !ok {
+	for _, k := range slices.Sorted(maps.Keys(cfg.Auths)) {
+		e := cfg.Auths[k]
+		if CanonicalHost(k) != host || e == (entry{}) {
 			continue
 		}
 		if e.Auth != "" {

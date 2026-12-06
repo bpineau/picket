@@ -3,6 +3,7 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"flag"
 	"fmt"
@@ -135,11 +136,10 @@ func run(args []string, getenv func(string) (string, bool), stdout, stderr io.Wr
 		return fail(err)
 	}
 
-	term := make(chan os.Signal, 1)
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, os.Interrupt)
+	defer stop()
 	hup := make(chan os.Signal, 1)
-	signal.Notify(term, syscall.SIGTERM, os.Interrupt)
 	signal.Notify(hup, syscall.SIGHUP)
-	defer signal.Stop(term)
 	defer signal.Stop(hup)
 
 	log.Info("start", "version", version, "containers", strings.Join(o.containers, ","),
@@ -153,5 +153,5 @@ func run(args []string, getenv func(string) (string, bool), stdout, stderr io.Wr
 		Once:            o.once,
 		DryRun:          o.dryRun,
 	}, dockerapi.New(o.socket), registry.New(roots.Pool(), realms), log)
-	return u.Run(term, hup)
+	return u.Run(ctx, hup)
 }

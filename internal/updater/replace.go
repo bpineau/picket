@@ -41,6 +41,8 @@ func (u *Updater) replace(ctx context.Context, name string, old recreate.Contain
 	if err != nil {
 		return false, err
 	}
+	// Once mutation starts, finish or roll back regardless of TERM.
+	ctx = context.Background()
 
 	var newID string
 	fail := func(step string, err error) (bool, error) {
@@ -116,7 +118,7 @@ func (u *Updater) replace(ctx context.Context, name string, old recreate.Contain
 	}
 
 	u.updated(name, image, from, to, fresh, started)
-	u.pending[name] = cleanup{old.ID, old.Image, proven}
+	u.pending[name] = cleanup{old.ID, old.Image, platformOf(old, oldImage), proven}
 	return true, u.finishCleanup(ctx, name)
 }
 
@@ -237,19 +239,25 @@ func (u *Updater) checkReplacement(ctx context.Context, name string, proven cont
 var errReplacementChanged = errors.New("replacement changed before cleanup; inspect manually")
 
 // clean deletes the old container, once its replacement still holds the
-// watched name, then the old image unless another container uses it.
+// watched name, then the old image unless another container or tag uses it.
 func (u *Updater) clean(ctx context.Context, name string, p *cleanup) error {
 	if p.oldID != "" {
 		if err := u.checkReplacement(ctx, name, p.proven); err != nil {
 			return err
 		}
-		err := u.docker.Remove(ctx, p.oldID, false)
-		if err != nil && !errors.Is(err, dockerapi.Status(http.StatusNotFound)) {
+		if err := u.docker.Remove(ctx, p.oldID, false); err != nil && !errors.Is(err, dockerapi.Status(http.StatusNotFound)) {
 			return err
 		}
 		p.oldID = ""
 	}
-	err := u.docker.RemoveImage(ctx, p.oldImage)
+	img, err := u.docker.Image(ctx, p.oldImage, p.oldPlatform)
+	if err == nil && len(img.RepoTags) > 0 {
+		u.log.Info("image kept", "container", name, "image", p.oldImage, "reason", "tagged")
+		return nil
+	}
+	if err == nil {
+		err = u.docker.RemoveImage(ctx, p.oldImage)
+	}
 	switch {
 	case errors.Is(err, dockerapi.Status(http.StatusConflict)):
 		u.log.Info("image kept", "container", name, "image", p.oldImage, "reason", "Docker HTTP 409")
@@ -338,18 +346,19 @@ func (u *Updater) awaitTakeover(ctx context.Context, name, image, id string, con
 	deadline := time.Now().Add(u.HealthTimeout)
 	reported := time.Now()
 	delay := u.Settle
+	done, stopping := u.done, false
 	for {
 		select {
-		case <-u.term:
+		case <-done:
 			// Retire once the successor is proven: at its start, it deletes
 			// this container even after this process has exited.
-			u.stopping = true
+			stopping, done = true, nil
 			delay = min(delay, time.Second)
 		case <-ctx.Done():
 			return ctx.Err()
 		case <-time.After(delay):
 		}
-		if u.stopping {
+		if stopping {
 			if _, err := u.prove(ctx, id, config); err == nil {
 				return nil
 			}
@@ -418,6 +427,6 @@ func (u *Updater) takeover(ctx context.Context, name string, self recreate.Conta
 		return err
 	}
 	u.updated(name, self.Config.Image, ref.LocalDigest(previous.RepoDigests), to, fresh, started)
-	u.pending[name] = cleanup{oldImage: old.Image}
+	u.pending[name] = cleanup{oldImage: old.Image, oldPlatform: platformOf(old, previous)}
 	return u.finishCleanup(ctx, name)
 }

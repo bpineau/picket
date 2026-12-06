@@ -331,6 +331,7 @@ func TestTransactions(t *testing.T) {
 					get("/containers/"+newID+"/json", healthy), // end of settle period
 					get("/containers/web/json", healthy),       // cleanup check
 					remove(oldID, false),
+					get("/images/"+oldImage+"/json", f.image(oldImage, prevDigest)),
 					call{"DELETE /images/" + oldImage, "", 409}, // shared: kept
 				)
 			}
@@ -430,13 +431,13 @@ func TestUnconfirmedStopAcrossCycles(t *testing.T) {
 			idle := f.initial()
 			idle[2].body = f.image(oldImage, nextDigest)
 			f.calls = append(f.calls, idle...)
-			if code := f.u.Run(nil, nil); code != 1 {
+			if code := f.u.Run(t.Context(), nil); code != 1 {
 				t.Fatal(code)
 			}
 
 			for range 2 {
 				f.calls = append(f.calls, get("/containers/json", "[]"), get("/containers/web/json", f.container(oldID, "web", false, "")))
-				if code := f.u.Run(nil, nil); code != 1 {
+				if code := f.u.Run(t.Context(), nil); code != 1 {
 					t.Fatal(code)
 				}
 			}
@@ -448,7 +449,7 @@ func TestUnconfirmedStopAcrossCycles(t *testing.T) {
 			// again. That later execution does not inherit the first stop.
 			stopped := strings.Replace(f.container(oldID, "web", false, ""), `"State":{`, `"State":{"StartedAt":"2026-01-01T00:00:00Z",`, 1)
 			f.calls = append(f.calls, get("/containers/json", "[]"), get("/containers/web/json", stopped))
-			if code := f.u.Run(nil, nil); code != 0 {
+			if code := f.u.Run(t.Context(), nil); code != 0 {
 				t.Fatal(code, f.logs.String())
 			}
 		})
@@ -488,7 +489,8 @@ func TestSuccessor(t *testing.T) {
 			f.calls = append(f.calls, get("/containers/"+oldID+"/json", old))
 			switch change {
 			case "none":
-				f.calls = append(f.calls, get("/containers/web/json", self), remove(oldID, true), call{"DELETE /images/" + oldImage, "", 200})
+				f.calls = append(f.calls, get("/containers/web/json", self), remove(oldID, true),
+					get("/images/"+oldImage+"/json", f.image(oldImage, prevDigest)), call{"DELETE /images/" + oldImage, "", 200})
 			case "successor renamed":
 				f.calls = append(f.calls, call{"GET /containers/web/json", "", 404})
 			}
@@ -511,15 +513,15 @@ func TestCycleSignalsAndRecovery(t *testing.T) {
 	hup := make(chan os.Signal, 1)
 	hup <- syscall.SIGHUP
 	// Deliver TERM on the second summary, after the HUP retry cleared the error.
-	term := make(chan os.Signal, 1)
+	ctx, cancel := context.WithCancel(t.Context())
 	f.u.log = slog.New(slog.NewTextHandler(onWrite(func(b []byte) (int, error) {
 		f.logs.Write(b)
 		if strings.Contains(string(b), "msg=cycle") && strings.Count(f.logs.String(), "msg=cycle") == 2 {
-			term <- syscall.SIGTERM
+			cancel()
 		}
 		return len(b), nil
 	}), nil))
-	if rc := f.u.Run(term, hup); rc != 0 {
+	if rc := f.u.Run(ctx, hup); rc != 0 {
 		t.Fatal(rc)
 	}
 	for _, want := range []string{"msg=blocked", `msg="error cleared"`, "checked=1 updated=0 failed=1", "checked=1 updated=0 failed=0"} {
@@ -577,11 +579,11 @@ func TestSelection(t *testing.T) {
 				f.calls = []call{get("/_ping", "OK"), get("/version", `{"ApiVersion":"1.43","MinAPIVersion":"1.24"}`)}
 				code = 1
 			}
-			if got := f.u.Run(nil, nil); got != code {
+			if got := f.u.Run(t.Context(), nil); got != code {
 				t.Fatal(got, f.logs.String())
 			}
 			if kind == "pinned" {
-				f.u.Run(nil, nil)
+				f.u.Run(t.Context(), nil)
 				if strings.Count(f.logs.String(), "msg=pinned") != 1 {
 					t.Fatal(f.logs.String())
 				}
@@ -595,9 +597,9 @@ func TestSelection(t *testing.T) {
 
 func TestTermDuringHandover(t *testing.T) {
 	f := setup(t)
-	term := make(chan os.Signal, 1)
-	term <- syscall.SIGTERM
-	f.u.term = term
+	done := make(chan struct{})
+	close(done)
+	f.u.done = done
 	f.u.Settle = time.Hour
 	f.u.HealthTimeout = time.Second
 	f.calls = []call{
@@ -606,7 +608,7 @@ func TestTermDuringHandover(t *testing.T) {
 		get("/containers/"+newID+"/json", f.container(newID, "web", true, "healthy")),
 	}
 	config := &recreate.Config{Healthcheck: &recreate.Healthcheck{Test: []string{"CMD", "check"}}}
-	if err := f.u.awaitTakeover(t.Context(), "web", f.ref, newID, config); err != nil || !f.u.stopping {
+	if err := f.u.awaitTakeover(t.Context(), "web", f.ref, newID, config); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -630,7 +632,11 @@ func TestSameImageUnderANewDigestIsNotReplaced(t *testing.T) {
 	pull := f.pull()[:2]
 	// The new manifest resolves to the image already running.
 	pull[1].body = f.image(oldImage, nextDigest)
-	f.calls = append(f.initial(), pull...)
+	f.calls = append(append(f.initial(), pull...), f.initial()...)
+	if _, changed, err := f.u.check(t.Context(), "web"); err != nil || changed {
+		t.Fatal(changed, err)
+	}
+	// A later cycle seeing the same index digest does not pull again.
 	if _, changed, err := f.u.check(t.Context(), "web"); err != nil || changed {
 		t.Fatal(changed, err)
 	}
@@ -733,6 +739,7 @@ func TestReplacementKeepsChangesMadeDuringThePull(t *testing.T) {
 		get("/containers/"+newID+"/json", healthy),
 		get("/containers/web/json", healthy),
 		remove(oldID, false),
+		get("/images/"+oldImage+"/json", f.image(oldImage, prevDigest)),
 		call{"DELETE /images/" + oldImage, "", 200},
 	)
 	f.calls = script
@@ -827,14 +834,12 @@ func TestKeepRecoveryCopyWhenReplacementChanges(t *testing.T) {
 func TestSelfStartWithLostReplies(t *testing.T) {
 	f := setup(t)
 	f.u.SelfID = oldID
-	term := make(chan os.Signal, 1)
-	f.u.term = term
+	done := make(chan struct{})
+	var once sync.Once
+	f.u.done = done
 	f.u.log = slog.New(slog.NewTextHandler(onWrite(func(b []byte) (int, error) {
 		if strings.Contains(string(b), "successor has not taken over yet") {
-			select {
-			case term <- syscall.SIGTERM:
-			default:
-			}
+			once.Do(func() { close(done) })
 		}
 		return f.logs.Write(b)
 	}), nil))
@@ -849,7 +854,7 @@ func TestSelfStartWithLostReplies(t *testing.T) {
 		call{"GET /containers/" + newID + "/json", "", 500},
 		get("/containers/"+newID+"/json", f.container(newID, "web", true, "healthy")),
 	)
-	if _, _, err := f.u.check(t.Context(), "web"); err != nil || !f.u.stopping {
+	if _, _, err := f.u.check(t.Context(), "web"); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -911,7 +916,7 @@ func TestFailedSelfRollbackStopsOtherUpdates(t *testing.T) {
 		// Docker's restart policy brought the successor back before removal.
 		call{remove(newID, false).request, "", 409},
 	)
-	if code := f.u.Run(nil, nil); code != 1 || f.u.ready || !strings.Contains(f.logs.String(), "restored=false") {
+	if code := f.u.Run(t.Context(), nil); code != 1 || f.u.ready || !strings.Contains(f.logs.String(), "restored=false") {
 		t.Fatal(code, f.logs.String())
 	}
 }
@@ -921,7 +926,7 @@ func TestMalformedImageIsOmittedFromErrors(t *testing.T) {
 	f.u.ready = true
 	body := strings.Replace(f.container(oldID, "web", true, ""), f.ref, "https://example.com/image?token=SECRET", 1)
 	f.calls = []call{get("/containers/json", "[]"), get("/containers/web/json", body)}
-	if code := f.u.Run(nil, nil); code != 1 || !strings.Contains(f.logs.String(), "invalid image reference") || strings.Contains(f.logs.String(), "SECRET") {
+	if code := f.u.Run(t.Context(), nil); code != 1 || !strings.Contains(f.logs.String(), "invalid image reference") || strings.Contains(f.logs.String(), "SECRET") {
 		t.Fatal(code, f.logs.String())
 	}
 }

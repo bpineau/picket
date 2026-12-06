@@ -107,6 +107,32 @@ func TestChallengeUnescapesValues(t *testing.T) {
 	}
 }
 
+func TestTokenOmitsEmptyService(t *testing.T) {
+	d := "sha256:" + strings.Repeat("a", 64)
+	s := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/token" {
+			if r.URL.Query().Has("service") {
+				t.Error("sent empty service:", r.URL.RawQuery)
+			}
+			fmt.Fprint(w, `{"token":"scoped"}`)
+			return
+		}
+		if r.Header.Get("Authorization") == "" {
+			w.Header().Set("WWW-Authenticate", fmt.Sprintf(`Bearer realm="https://%s/token"`, r.Host))
+			w.WriteHeader(401)
+			return
+		}
+		w.Header().Set("Docker-Content-Digest", d)
+	}))
+	defer s.Close()
+	pool := x509.NewCertPool()
+	pool.AddCert(s.Certificate())
+	r, _ := Parse(strings.TrimPrefix(s.URL, "https://") + "/web")
+	if m, err := New(pool, nil).Resolve(t.Context(), r, credentials.Login{}); err != nil || m.Digest != d {
+		t.Fatal(m, err)
+	}
+}
+
 func TestRejectMalformedRegistryResponses(t *testing.T) {
 	for _, kind := range []string{"missing digest", "duplicate digest", "bad digest", "redirect", "oversized token", "trailing token JSON", "redirected token", "bad token alphabet"} {
 		t.Run(kind, func(t *testing.T) {

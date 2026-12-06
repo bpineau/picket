@@ -96,15 +96,9 @@ func allowed(method, path string) bool {
 	case len(p) == 2 && p[0] == "images":
 		return method == "DELETE" && imageID.MatchString(p[1])
 	case len(p) >= 3 && p[0] == "images" && p[len(p)-1] == "json":
-		if method != "GET" {
-			return false
-		}
-		for _, s := range p[1 : len(p)-1] {
-			if !imageSegment.MatchString(s) {
-				return false
-			}
-		}
-		return true
+		return method == "GET" && !slices.ContainsFunc(p[1:len(p)-1], func(s string) bool {
+			return !imageSegment.MatchString(s)
+		})
 	}
 	return false
 }
@@ -143,8 +137,8 @@ func (c *Client) request(ctx context.Context, method, path string, query url.Val
 		// A refused create can quote the submitted configuration, its
 		// environment included: its message is dropped.
 		var reply struct{ Message string }
-		decoded := json.NewDecoder(io.LimitReader(resp.Body, 64<<10)).Decode(&reply) == nil
-		if decoded && method+" "+path != "POST /containers/create" {
+		if method+" "+path != "POST /containers/create" &&
+			json.NewDecoder(io.LimitReader(resp.Body, 64<<10)).Decode(&reply) == nil {
 			if msg := daemonReason(reply.Message); msg != "" {
 				err = fmt.Errorf("%w: %s", err, msg)
 			}
@@ -203,11 +197,10 @@ func (c *Client) Check(ctx context.Context) error {
 	}
 	lo, err1 := minorVersion(v.MinAPIVersion)
 	hi, err2 := minorVersion(v.APIVersion)
-	pinned, _ := minorVersion(Version)
 	if err1 != nil || err2 != nil {
 		return errors.New("daemon reported an invalid Engine API version")
 	}
-	if lo > pinned || hi < pinned {
+	if pinned, _ := minorVersion(Version); lo > pinned || hi < pinned {
 		return fmt.Errorf("daemon supports Engine API 1.%d to 1.%d, not %s", lo, hi, Version)
 	}
 	c.platformInspect = hi >= 49
@@ -343,10 +336,10 @@ func (c *Client) Pull(ctx context.Context, repo, tag, platform, auth string) (st
 			}
 			pulled = d
 		}
-		if msg.ErrorDetail != nil && msg.Error == "" {
-			msg.Error = msg.ErrorDetail.Message
-		}
 		if msg.Error != "" || msg.ErrorDetail != nil {
+			if msg.Error == "" {
+				msg.Error = msg.ErrorDetail.Message
+			}
 			failure = errors.New("pull: daemon reported a failure")
 			if text := daemonReason(msg.Error); text != "" {
 				failure = fmt.Errorf("pull: %s", text)
@@ -393,11 +386,10 @@ func (c *Client) Create(ctx context.Context, name, platform string, body []byte)
 // Start starts a container. A container that is already running counts as
 // started (the daemon answers 304).
 func (c *Client) Start(ctx context.Context, id string) error {
-	err := c.call(ctx, "POST", "/containers/"+id+"/start", nil, nil, nil)
-	if errors.Is(err, Status(http.StatusNotModified)) {
-		return nil
+	if err := c.call(ctx, "POST", "/containers/"+id+"/start", nil, nil, nil); !errors.Is(err, Status(http.StatusNotModified)) {
+		return err
 	}
-	return err
+	return nil
 }
 
 // Remove deletes a container. Its volumes are always kept: a replacement

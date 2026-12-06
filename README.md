@@ -61,7 +61,8 @@ Each flag can also be set through an environment variable, such as
 | --dry-run | false | Report available updates, change nothing |
 
 `SIGHUP` (`docker kill -s HUP picket`) runs a cycle at once and retries blocked
-digests. `SIGTERM` lets a replacement in progress finish or roll back.
+digests. `SIGTERM` cancels checks and pulls before mutation, and lets a
+replacement in progress finish or roll back.
 
 ## How it works
 
@@ -80,8 +81,8 @@ At each cycle, for each container in turn:
   aliases and static addresses are kept.
 - **Prove** the replacement: healthy before `--health-timeout` if it has a
   healthcheck, otherwise running, without restart or pause, through
-  `--settle`. Then remove the old container and, unless another container
-  uses it, the old image.
+  `--settle`. Then remove the old container and, unless another container or
+  tag uses it, the old image.
 
 On failure picket removes the replacement, renames the old container back
 and starts it. The failed digest is then blocked until the tag moves or
@@ -98,8 +99,9 @@ cycle.
 - `stop unconfirmed`: Docker did not confirm a stop. picket does not restart
   that container, and reports it at every cycle until it is resolved or you
   send `SIGHUP`.
-- An auto-remove container is refused: stopping it would delete the rollback
-  copy.
+- An auto-remove container or one using `--volumes-from` is refused:
+  stopping an auto-remove container would delete the rollback copy, and
+  inherited volumes cannot be separated from the container's own.
 
 ## Log contract
 

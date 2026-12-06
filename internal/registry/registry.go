@@ -102,10 +102,10 @@ func challenge(s string) (*url.URL, string, error) {
 		if rest == "" {
 			break
 		}
-		if rest[0] != ',' {
+		var comma bool
+		if rest, comma = strings.CutPrefix(rest, ","); !comma {
 			return nil, "", bad
 		}
-		rest = rest[1:]
 	}
 	u, err := url.Parse(params["realm"])
 	if err != nil || u.Scheme != "https" || !credentials.ValidHost(u.Host) || u.User != nil || u.Fragment != "" {
@@ -121,7 +121,9 @@ func (c *Client) token(ctx context.Context, r Reference, auth string, login cred
 	}
 	q := realm.Query()
 	q.Set("scope", "repository:"+r.Repo+":pull")
-	q.Set("service", service)
+	if service != "" {
+		q.Set("service", service)
+	}
 	realm.RawQuery = q.Encode()
 	req, err := http.NewRequestWithContext(ctx, "GET", realm.String(), nil)
 	if err != nil {

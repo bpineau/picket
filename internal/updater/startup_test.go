@@ -115,7 +115,7 @@ func TestCredentialHelperStopsPicket(t *testing.T) {
 		get("/_ping", "OK"), get("/version", `{"ApiVersion":"1.52","MinAPIVersion":"1.44"}`),
 		get("/containers/web/json", f.container(oldID, "web", true, "")),
 	}
-	if code := f.u.Run(nil, nil); code != 2 {
+	if code := f.u.Run(t.Context(), nil); code != 2 {
 		t.Fatal(code)
 	}
 }

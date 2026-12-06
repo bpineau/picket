@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"path"
 	"reflect"
 	"slices"
 	"strings"
@@ -120,6 +121,7 @@ func (c *Container) Healthy() bool {
 type Image struct {
 	ID          string
 	Config      *Config
+	RepoTags    []string
 	RepoDigests []string
 	Platform
 	Descriptor *struct{ Digest string }
@@ -171,21 +173,28 @@ func Derive(old Container, image Image) ([]byte, error) {
 	if old.Config == nil || image.Config == nil || old.HostConfig == nil {
 		return nil, errors.New("incomplete inspect configuration")
 	}
-	autoRemove, err := hostField[bool](old.HostConfig, "AutoRemove")
-	if err != nil {
+	if autoRemove, err := hostField[bool](old.HostConfig, "AutoRemove"); err != nil {
 		return nil, err
-	}
-	if autoRemove {
+	} else if autoRemove {
 		// Stopping it would delete it, and with it the rollback copy.
 		return nil, errors.New("cannot replace an auto-remove container safely")
 	}
-	config := withoutDefaults(*old.Config, *image.Config)
+	if from, err := hostField[[]string](old.HostConfig, "VolumesFrom"); err != nil {
+		return nil, err
+	} else if len(from) > 0 {
+		return nil, errors.New("cannot replace a container with volumes-from")
+	}
 	mode, err := hostField[string](old.HostConfig, "NetworkMode")
 	if err != nil {
 		return nil, err
 	}
+	uts, err := hostField[string](old.HostConfig, "UTSMode")
+	if err != nil {
+		return nil, err
+	}
+	config := withoutDefaults(*old.Config, *image.Config)
 	switch {
-	case strings.HasPrefix(mode, "container:"):
+	case strings.HasPrefix(mode, "container:") || uts == "host":
 		// The names come from the namespace's owner, and Docker refuses
 		// them on a container that joins it.
 		config.Hostname, config.Domainname = "", ""
@@ -196,23 +205,18 @@ func Derive(old Container, image Image) ([]byte, error) {
 	if err := preserveVolumes(old, host); err != nil {
 		return nil, err
 	}
-	networking := endpoints(old, mode)
 	return json.Marshal(struct {
 		Config
 		HostConfig       map[string]json.RawMessage
 		NetworkingConfig *networkingConfig `json:",omitempty"`
-	}{config, host, networking})
+	}{config, host, endpoints(old, mode)})
 }
 
 // withoutDefaults removes from c every value equal to its image's default d.
 // An operator value that happens to equal the default is removed too: the two
 // cannot be told apart.
 func withoutDefaults(c, d Config) Config {
-	inherited := make(map[string]bool, len(d.Env))
-	for _, v := range d.Env {
-		inherited[v] = true
-	}
-	c.Env = slices.DeleteFunc(slices.Clone(c.Env), func(v string) bool { return inherited[v] })
+	c.Env = slices.DeleteFunc(slices.Clone(c.Env), func(v string) bool { return slices.Contains(d.Env, v) })
 	c.Labels = overrides(c.Labels, d.Labels)
 	c.Volumes = overrides(c.Volumes, d.Volumes)
 	c.ExposedPorts = overrides(c.ExposedPorts, d.ExposedPorts)
@@ -230,10 +234,7 @@ func withoutDefaults(c, d Config) Config {
 // overrides returns the entries of effective that are not the image's own.
 func overrides[V comparable](effective, defaults map[string]V) map[string]V {
 	out := maps.Clone(effective)
-	maps.DeleteFunc(out, func(k string, v V) bool {
-		d, ok := defaults[k]
-		return ok && d == v
-	})
+	maps.DeleteFunc(out, func(k string, v V) bool { d, ok := defaults[k]; return ok && d == v })
 	return out
 }
 
@@ -271,12 +272,10 @@ func clearIfEqual[T any](field *T, def T) {
 // hostField decodes one HostConfig field, the zero value when it is absent.
 func hostField[T any](host map[string]json.RawMessage, key string) (T, error) {
 	var v T
-	raw := host[key]
-	if raw == nil {
-		return v, nil
-	}
-	if err := json.Unmarshal(raw, &v); err != nil {
-		return v, fmt.Errorf("HostConfig.%s: %w", key, err)
+	if raw := host[key]; raw != nil {
+		if err := json.Unmarshal(raw, &v); err != nil {
+			return v, fmt.Errorf("HostConfig.%s: %w", key, err)
+		}
 	}
 	return v, nil
 }
@@ -289,8 +288,7 @@ type networkingConfig struct {
 // mode shares another namespace (host, none, container:<id>) and so accepts
 // none.
 func endpoints(old Container, mode string) *networkingConfig {
-	shared := mode == "host" || mode == "none" || strings.HasPrefix(mode, "container:")
-	if shared || len(old.NetworkSettings.Networks) == 0 {
+	if mode == "host" || mode == "none" || strings.HasPrefix(mode, "container:") || len(old.NetworkSettings.Networks) == 0 {
 		return nil
 	}
 	return &networkingConfig{old.NetworkSettings.Networks}
@@ -311,7 +309,7 @@ func preserveVolumes(old Container, host map[string]json.RawMessage) error {
 		if m.Name == "" || m.Destination == "" {
 			return errors.New("incomplete volume inspect")
 		}
-		volumes[m.Destination] = m.Name
+		volumes[path.Clean(m.Destination)] = m.Name
 	}
 	covered := map[string]bool{}
 
@@ -322,13 +320,12 @@ func preserveVolumes(old Container, host map[string]json.RawMessage) error {
 	for i, b := range binds {
 		first, rest, hasColon := strings.Cut(b, ":")
 		// "/dst" and "/dst:ro" name no source; "src:/dst[:mode]" does.
-		destinationOnly := !hasColon || !strings.HasPrefix(rest, "/")
-		if name := volumes[first]; name != "" && destinationOnly {
-			binds[i] = name + ":" + b
-			covered[first] = true
+		if dst := path.Clean(first); (!hasColon || !strings.HasPrefix(rest, "/")) && volumes[dst] != "" {
+			binds[i] = volumes[dst] + ":" + b
+			covered[dst] = true
 		} else if hasColon {
-			destination, _, _ := strings.Cut(rest, ":")
-			covered[destination] = true
+			dst, _, _ := strings.Cut(rest, ":")
+			covered[path.Clean(dst)] = true
 		}
 	}
 	if len(binds) > 0 {
@@ -345,19 +342,19 @@ func preserveVolumes(old Container, host map[string]json.RawMessage) error {
 		if json.Unmarshal(raw, &m) != nil || json.Unmarshal(raw, &fields) != nil {
 			return errors.New("HostConfig.Mounts: invalid mount")
 		}
-		covered[m.Target] = true
+		target := path.Clean(m.Target)
+		covered[target] = true
 		if m.Type != "volume" || m.Source != "" {
 			continue
 		}
-		name := volumes[m.Target]
-		if name == "" {
+		if volumes[target] == "" {
 			return errors.New("missing source for anonymous mount")
 		}
-		fields["Source"] = rawJSON(name)
+		fields["Source"] = rawJSON(volumes[target])
 		mounts[i] = rawJSON(fields)
 	}
 	for _, v := range old.Mounts {
-		if v.Type == "volume" && !covered[v.Destination] {
+		if v.Type == "volume" && !covered[path.Clean(v.Destination)] {
 			mounts = append(mounts, rawJSON(struct {
 				Type, Source, Target string
 				ReadOnly             bool

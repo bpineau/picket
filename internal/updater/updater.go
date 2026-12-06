@@ -53,6 +53,7 @@ func runOf(c recreate.Container) containerRun { return containerRun{c.ID, c.Stat
 // cleanup is what remains to delete after a successful replacement.
 type cleanup struct {
 	oldID, oldImage string
+	oldPlatform     *recreate.Platform
 	proven          containerRun
 }
 
@@ -63,15 +64,15 @@ type Updater struct {
 	docker   *dockerapi.Client
 	registry *registry.Client
 	log      *slog.Logger
-	term     <-chan os.Signal
-	ready    bool // the startup checks passed
-	stopping bool // TERM arrived during a self-update handover
+	done     <-chan struct{} // closed on TERM
+	ready    bool            // the startup checks passed
 
 	failing     map[string]bool   // containers whose last check failed
 	noted       map[string]string // passive state already logged: pinned or stopped
 	blocked     map[string]block
 	pending     map[string]cleanup
 	unconfirmed map[string]containerRun // a stop may still finish for this run
+	same        map[string][2]string    // {manifestID, indexDigest} already proven unchanged
 }
 
 // New returns an Updater. It contacts neither the daemon nor a registry.
@@ -86,37 +87,42 @@ func New(o Options, d *dockerapi.Client, r *registry.Client, l *slog.Logger) *Up
 		blocked:     map[string]block{},
 		pending:     map[string]cleanup{},
 		unconfirmed: map[string]containerRun{},
+		same:        map[string][2]string{},
 	}
 }
 
 // Run executes a cycle at once, then one per Interval, or at once on SIGHUP,
-// which also lifts every block. TERM is honoured between containers; a
-// replacement in progress finishes or rolls back first. Run returns the
-// process exit status.
-func (u *Updater) Run(term, hup <-chan os.Signal) int {
-	u.term = term
+// which also lifts every block. Canceling ctx stops read/pull work before
+// mutation; a replacement in progress finishes or rolls back first. Run
+// returns the process exit status.
+func (u *Updater) Run(ctx context.Context, hup <-chan os.Signal) int {
+	u.done = ctx.Done()
 	for {
 		checked, updated, failed := 0, 0, 0
 		if !u.ready {
-			err := u.prepare(context.Background())
-			u.report("", "", err)
-			if errors.Is(err, credentials.ErrHelper) {
-				// A configuration error: retrying cannot fix it.
-				u.summary(0, 0, 1)
-				return 2
-			}
-			u.ready = err == nil
-			if err != nil {
-				failed++
+			err := u.prepare(ctx)
+			if ctx.Err() == nil {
+				u.report("", "", err)
+				if errors.Is(err, credentials.ErrHelper) {
+					// A configuration error: retrying cannot fix it.
+					u.summary(0, 0, 1)
+					return 2
+				}
+				u.ready = err == nil
+				if err != nil {
+					failed++
+				}
 			}
 		}
 		if u.ready {
 			for _, name := range u.Names {
-				if u.stopping || received(term) {
-					u.stopping = true
+				if ctx.Err() != nil {
 					break
 				}
-				image, changed, err := u.check(context.Background(), name)
+				image, changed, err := u.check(ctx, name)
+				if ctx.Err() != nil && !changed && errors.Is(err, context.Canceled) {
+					break
+				}
 				if _, pending := u.unconfirmed[name]; pending && !errors.Is(err, errLateStop) {
 					err = errors.Join(err, errors.New("stop still unconfirmed; inspect manually"))
 				}
@@ -135,7 +141,7 @@ func (u *Updater) Run(term, hup <-chan os.Signal) int {
 		}
 		u.summary(checked, updated, failed)
 		switch {
-		case u.stopping:
+		case ctx.Err() != nil:
 			return 0
 		case u.Once && failed > 0:
 			return 1
@@ -143,23 +149,13 @@ func (u *Updater) Run(term, hup <-chan os.Signal) int {
 			return 0
 		}
 		select {
-		case <-term:
+		case <-ctx.Done():
 			return 0
 		case <-hup:
 			clear(u.blocked)
 			clear(u.unconfirmed)
 		case <-time.After(u.Interval):
 		}
-	}
-}
-
-// received reports whether a signal is waiting on c, without blocking.
-func received(c <-chan os.Signal) bool {
-	select {
-	case <-c:
-		return true
-	default:
-		return false
 	}
 }
 
@@ -241,12 +237,8 @@ func ContainerID(r io.Reader) (string, error) {
 	}
 	for line := range strings.SplitSeq(string(b), "\n") {
 		// Fields: mount ID, parent ID, major:minor, root, mount point, ...
-		f := strings.Fields(line)
-		if len(f) < 5 {
-			continue
-		}
-		switch f[4] {
-		case "/etc/hostname", "/etc/resolv.conf", "/etc/hosts":
+		if f := strings.Fields(line); len(f) >= 5 &&
+			(f[4] == "/etc/hostname" || f[4] == "/etc/resolv.conf" || f[4] == "/etc/hosts") {
 			if m := mountID.FindStringSubmatch(f[3]); m != nil {
 				return m[1], nil
 			}
@@ -299,7 +291,7 @@ func (u *Updater) completeSelfUpdate(ctx context.Context) error {
 		if err != nil || predecessor == "" || u.DryRun {
 			return err
 		}
-		return u.takeover(ctx, name, self, predecessor)
+		return u.takeover(context.Background(), name, self, predecessor)
 	}
 	return nil
 }
@@ -314,10 +306,15 @@ var errLateStop = errors.New("container stopped after an unconfirmed stop; inspe
 // parse as a Docker Hub repository name.
 func localImageID(ref, imageID string) bool {
 	id := strings.TrimPrefix(ref, "sha256:")
-	if id == "" || strings.Trim(id, "0123456789abcdef") != "" {
-		return false
+	return id != "" && strings.Trim(id, "0123456789abcdef") == "" &&
+		strings.HasPrefix(strings.TrimPrefix(imageID, "sha256:"), id)
+}
+
+func platformOf(c recreate.Container, img recreate.Image) *recreate.Platform {
+	if c.ImageManifestDescriptor != nil {
+		return &img.Platform
 	}
-	return strings.HasPrefix(strings.TrimPrefix(imageID, "sha256:"), id)
+	return nil
 }
 
 // check brings one container up to date. It returns the container's image
@@ -343,10 +340,9 @@ func (u *Updater) check(ctx context.Context, name string) (string, bool, error) 
 		return "", false, err
 	}
 	if run, ok := u.unconfirmed[name]; ok {
-		switch {
-		case run != runOf(c):
+		if run != runOf(c) {
 			delete(u.unconfirmed, name)
-		case !c.State.Running:
+		} else if !c.State.Running {
 			return image, false, errLateStop
 		}
 	}
@@ -379,7 +375,7 @@ func (u *Updater) check(ctx context.Context, name string) (string, bool, error) 
 	if err != nil {
 		return image, false, err
 	}
-	if registry.ContainsDigest(old.RepoDigests, remote.Digest) {
+	if registry.ContainsDigest(old.RepoDigests, remote.Digest) || u.same[name] == [2]string{old.ManifestID(), remote.Digest} {
 		delete(u.blocked, name)
 		return image, false, nil
 	}
@@ -400,11 +396,7 @@ func (u *Updater) check(ctx context.Context, name string) (string, bool, error) 
 	if err != nil {
 		return image, false, err
 	}
-	var selection *recreate.Platform
-	if c.ImageManifestDescriptor != nil {
-		selection = &old.Platform
-	}
-	fresh, err := u.docker.Image(ctx, image, selection)
+	fresh, err := u.docker.Image(ctx, image, platformOf(c, old))
 	if err != nil {
 		return image, false, err
 	}
@@ -417,6 +409,7 @@ func (u *Updater) check(ctx context.Context, name string) (string, bool, error) 
 	if fresh.ManifestID() == old.ManifestID() {
 		// The tag now names another manifest of the same image, as when a
 		// multi-platform index changes for another platform only.
+		u.same[name] = [2]string{old.ManifestID(), to}
 		delete(u.blocked, name)
 		return image, false, nil
 	}
@@ -439,18 +432,14 @@ func (u *Updater) finishCleanup(ctx context.Context, name string) error {
 	if !ok {
 		return nil
 	}
-	if err := u.clean(ctx, name, &p); err != nil {
-		if errors.Is(err, errReplacementChanged) {
-			// Leave the recovery copy to the operator. Once it is removed,
-			// the ordinary leftover check lets updates resume.
-			delete(u.pending, name)
-		} else {
-			u.pending[name] = p
-		}
-		return err
+	err := u.clean(ctx, name, &p)
+	if err == nil || errors.Is(err, errReplacementChanged) {
+		// On a changed replacement, leave the recovery copy to the operator.
+		delete(u.pending, name)
+	} else {
+		u.pending[name] = p
 	}
-	delete(u.pending, name)
-	return nil
+	return err
 }
 
 // refuseLeftover fails while a recovery copy of name exists: an interrupted

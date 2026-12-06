@@ -5,9 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"os"
 	"strings"
-	"syscall"
 	"testing"
 	"time"
 
@@ -84,9 +82,29 @@ func TestCheckRefusals(t *testing.T) {
 
 func TestCleanup(t *testing.T) {
 	f := setup(t)
-	f.calls = []call{{"DELETE /images/" + oldImage, "", 404}}
+	f.calls = []call{{"GET /images/" + oldImage + "/json", "", 404}}
 	if err := f.u.clean(t.Context(), "web", &cleanup{oldImage: oldImage}); err != nil {
 		t.Fatal("an image already gone needs no cleanup:", err)
+	}
+
+	f = setup(t)
+	f.calls = []call{{"GET /images/" + oldImage + "/json", "", 500}}
+	if err := f.u.clean(t.Context(), "web", &cleanup{oldImage: oldImage}); err == nil {
+		t.Fatal("inspect error ignored")
+	}
+
+	f = setup(t)
+	tagged := strings.Replace(f.image(oldImage, prevDigest), "{", `{"RepoTags":["web:backup"],`, 1)
+	f.calls = []call{get("/images/"+oldImage+"/json", tagged)}
+	if err := f.u.clean(t.Context(), "web", &cleanup{oldImage: oldImage}); err != nil ||
+		!strings.Contains(f.logs.String(), `msg="image kept" container=web image=`+oldImage+` reason=tagged`) {
+		t.Fatal(err, f.logs.String())
+	}
+
+	f = setup(t)
+	f.calls = []call{get("/images/"+oldImage+"/json", f.image(oldImage, prevDigest)), {"DELETE /images/" + oldImage, "", 404}}
+	if err := f.u.clean(t.Context(), "web", &cleanup{oldImage: oldImage}); err != nil {
+		t.Fatal("an image deleted concurrently needs no cleanup:", err)
 	}
 
 	f = setup(t)
@@ -165,9 +183,10 @@ func TestRunCountsAnUpdate(t *testing.T) {
 		get("/containers/"+newID+"/json", healthy), // and ends
 		get("/containers/web/json", healthy),
 		remove(oldID, false),
+		get("/images/"+oldImage+"/json", f.image(oldImage, prevDigest)),
 		call{"DELETE /images/" + oldImage, "", 200},
 	)
-	if code := f.u.Run(nil, nil); code != 0 || !strings.Contains(f.logs.String(), "checked=1 updated=1 failed=0") {
+	if code := f.u.Run(t.Context(), nil); code != 0 || !strings.Contains(f.logs.String(), "checked=1 updated=1 failed=0") {
 		t.Fatal(code, f.logs.String())
 	}
 }
@@ -175,9 +194,25 @@ func TestRunCountsAnUpdate(t *testing.T) {
 func TestRunStopsOnTermBeforeTheNextContainer(t *testing.T) {
 	f := setup(t)
 	f.u.ready = true
-	term := make(chan os.Signal, 1)
-	term <- syscall.SIGTERM
-	if code := f.u.Run(term, nil); code != 0 || !strings.Contains(f.logs.String(), "checked=0") {
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if code := f.u.Run(ctx, nil); code != 0 || !strings.Contains(f.logs.String(), "checked=0") {
+		t.Fatal(code, f.logs.String())
+	}
+}
+
+func TestRunStopsBeforeMutationWhenCanceledDuringPull(t *testing.T) {
+	f := setup(t)
+	f.u.ready = true
+	ctx, cancel := context.WithCancel(t.Context())
+	f.u.log = logTo(func(line string) {
+		f.logs.WriteString(line)
+		if strings.Contains(line, `msg="update available"`) {
+			cancel()
+		}
+	})
+	f.calls = f.initial()
+	if code := f.u.Run(ctx, nil); code != 0 || !strings.Contains(f.logs.String(), "checked=0 updated=0 failed=0") {
 		t.Fatal(code, f.logs.String())
 	}
 }
@@ -185,21 +220,21 @@ func TestRunStopsOnTermBeforeTheNextContainer(t *testing.T) {
 func TestRunWaitsTheIntervalThenStops(t *testing.T) {
 	f := setup(t)
 	f.u.ready, f.u.Once, f.u.DryRun = true, false, true
-	f.u.Interval = time.Millisecond
+	f.u.Interval = 20 * time.Millisecond
 	unchanged := f.initial()
 	unchanged[2].body = f.image(oldImage, nextDigest)
 	f.calls = append(append([]call{}, unchanged...), unchanged...)
-	term := make(chan os.Signal, 1)
+	ctx, cancel := context.WithCancel(t.Context())
 	cycles := 0
 	f.u.log = logTo(func(line string) {
 		f.logs.WriteString(line)
 		if strings.Contains(line, "msg=cycle") {
 			if cycles++; cycles == 2 {
-				term <- syscall.SIGTERM // received while waiting for the next cycle
+				time.AfterFunc(5*time.Millisecond, cancel) // received while waiting for the next cycle
 			}
 		}
 	})
-	if code := f.u.Run(term, nil); code != 0 || cycles != 2 {
+	if code := f.u.Run(ctx, nil); code != 0 || cycles != 2 {
 		t.Fatal(code, cycles, f.logs.String())
 	}
 }

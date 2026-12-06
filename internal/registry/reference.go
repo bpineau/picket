@@ -46,14 +46,11 @@ func Parse(s string) (Reference, error) {
 	first, rest, slash := strings.Cut(name, "/")
 	r.Host = credentials.Hub
 	if slash && (strings.ContainsAny(first, ".:") || first == "localhost") {
-		r.Host = strings.ToLower(first)
-		name = rest
+		r.Host, name = strings.ToLower(first), rest
 		if !credentials.ValidHost(r.Host) {
 			return r, invalid
 		}
-		if r.Host == "docker.io" || r.Host == "index.docker.io" {
-			r.Host = credentials.Hub
-		}
+		r.Host = credentials.CanonicalHost(r.Host)
 	}
 	if r.Host == credentials.Hub && !strings.Contains(name, "/") {
 		name = "library/" + name
